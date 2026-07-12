@@ -85,7 +85,15 @@ run_ansible() {
         "-e" "KUBECONFIG=/workspace/.kubeconfig"
     )
 
-    podman run --rm -it \
+    # Use an interactive TTY only when we actually have one (real terminal).
+    # In CI / automation (no TTY), -t mangles output — fall back to -i so the
+    # playbook still streams cleanly. Interactive prompts need a real terminal.
+    local tty_flags="-i"
+    if [ -t 0 ] && [ -t 1 ]; then
+        tty_flags="-it"
+    fi
+
+    podman run --rm $tty_flags \
         "${volumes[@]}" \
         "${env_vars[@]}" \
         --network host \
