@@ -1,0 +1,92 @@
+---
+# Tear down what rhoai-ogx created. Guarded by force_destroy (set by
+# `./ansible-runner.sh destroy --destroy`). By default it removes model serving,
+# the OGX distribution, and the DataScienceCluster but LEAVES the operators
+# installed. Pass -e destroy_operators=true to also remove the operators.
+- name: Destroy rhoai-ogx resources
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+  tasks:
+    - name: Destroy — confirm intent
+      ansible.builtin.assert:
+        that: force_destroy | default(false) | bool
+        fail_msg: "Refusing to destroy without confirmation. Use: ./ansible-runner.sh destroy --destroy"
+
+    - name: Destroy — OGX LlamaStackDistribution + namespace
+      kubernetes.core.k8s:
+        state: absent
+        api_version: "{{ item.api }}"
+        kind: "{{ item.kind }}"
+        name: "{{ item.name }}"
+        namespace: "{{ item.ns | default(omit) }}"
+      loop:
+        - { api: "llamastack.io/v1alpha1", kind: "LlamaStackDistribution", name: "rhoai-ogx", ns: "{{ ogx_namespace }}" }
+        - { api: "v1", kind: "Namespace", name: "{{ ogx_namespace }}" }
+      failed_when: false
+
+    - name: Destroy — model serving namespace (removes ISVCs, runtimes, jobs)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: Namespace
+        name: "{{ serving_namespace }}"
+      failed_when: false
+
+    - name: Destroy — DataScienceCluster
+      kubernetes.core.k8s:
+        state: absent
+        api_version: datasciencecluster.opendatahub.io/v1
+        kind: DataScienceCluster
+        name: default-dsc
+        wait: true
+        wait_timeout: 300
+      failed_when: false
+
+    - name: Destroy — turn off Gen AI Playground flag (best-effort)
+      kubernetes.core.k8s:
+        state: patched
+        definition:
+          apiVersion: opendatahub.io/v1alpha
+          kind: OdhDashboardConfig
+          metadata:
+            name: odh-dashboard-config
+            namespace: "{{ rhoai_applications_namespace }}"
+          spec:
+            dashboardConfig:
+              genAiStudio: false
+      failed_when: false
+
+    - name: Destroy — operators (only with -e destroy_operators=true)
+      when: destroy_operators | default(false) | bool
+      block:
+        - name: Destroy — remove DSCInitialization
+          kubernetes.core.k8s:
+            state: absent
+            api_version: dscinitialization.opendatahub.io/v1
+            kind: DSCInitialization
+            name: default-dsci
+          failed_when: false
+
+        - name: Destroy — remove operator Subscriptions + namespaces
+          kubernetes.core.k8s:
+            state: absent
+            api_version: "{{ item.api }}"
+            kind: "{{ item.kind }}"
+            name: "{{ item.name }}"
+            namespace: "{{ item.ns | default(omit) }}"
+          loop:
+            - { api: "nvidia.com/v1", kind: "ClusterPolicy", name: "gpu-cluster-policy" }
+            - { api: "v1", kind: "Namespace", name: "nvidia-gpu-operator" }
+            - { api: "v1", kind: "Namespace", name: "openshift-nfd" }
+            - { api: "v1", kind: "Namespace", name: "{{ rhoai_operator_namespace }}" }
+            - { api: "v1", kind: "Namespace", name: "{{ rhoai_applications_namespace }}" }
+          failed_when: false
+
+    - name: Destroy — done
+      ansible.builtin.debug:
+        msg: >-
+          Removed model serving, OGX distribution, and the DataScienceCluster.
+          {{ 'Operators also removed.' if (destroy_operators | default(false) | bool)
+             else 'Operators left installed (use -e destroy_operators=true to remove).' }}

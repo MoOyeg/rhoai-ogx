@@ -1,0 +1,85 @@
+---
+# Optionally deploy a standalone OGX / Llama Stack distribution wired to the first
+# served model, exposed over an edge-TLS Route. Only runs when the OGX
+# (llamastackoperator) LlamaStackDistribution CRD is present on the cluster.
+
+- name: OGX — is the LlamaStackDistribution CRD present?
+  ansible.builtin.command: oc get crd llamastackdistributions.llamastack.io
+  register: _lsd_crd
+  changed_when: false
+  failed_when: false
+
+- name: OGX — pick the first ready served model
+  ansible.builtin.set_fact:
+    first_model: "{{ (served_models | default([]) | selectattr('ready') | list | first) | default(None) }}"
+
+- name: OGX — skip (prereqs not met)
+  ansible.builtin.debug:
+    msg: >-
+      Skipping OGX LlamaStackDistribution — {{ 'no ready served model' if (first_model is none)
+      else 'llamastackdistributions CRD not found (enable the ogx feature first)' }}.
+  when: _lsd_crd.rc != 0 or (first_model is none)
+
+- name: OGX — deploy the LlamaStackDistribution
+  when: _lsd_crd.rc == 0 and (first_model is not none)
+  block:
+    - name: OGX — namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ ogx_namespace }}"
+
+    - name: OGX — LlamaStackDistribution (remote-vllm -> served model)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'llamastackdistribution.yaml.j2') | from_yaml }}"
+
+    - name: OGX — wait until Ready
+      ansible.builtin.command: >-
+        oc get llamastackdistribution rhoai-ogx -n {{ ogx_namespace }}
+        -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+      register: _lsd_ready
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: "'True' in (_lsd_ready.stdout | default(''))"
+
+    - name: OGX — expose via edge-TLS Route
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: route.openshift.io/v1
+          kind: Route
+          metadata:
+            name: rhoai-ogx
+            namespace: "{{ ogx_namespace }}"
+          spec:
+            to:
+              kind: Service
+              name: rhoai-ogx-service
+            port:
+              targetPort: 8321
+            tls:
+              termination: edge
+              insecureEdgeTerminationPolicy: Redirect
+
+    - name: OGX — read route host
+      ansible.builtin.command: "oc get route rhoai-ogx -n {{ ogx_namespace }} -o jsonpath={.spec.host}"
+      register: _ogx_route
+      changed_when: false
+      failed_when: false
+
+    - name: OGX — endpoint
+      ansible.builtin.set_fact:
+        ogx_endpoint: "{{ ('https://' + _ogx_route.stdout) if (_ogx_route.stdout | default('') | length > 0) else 'pending' }}"
+
+    - name: OGX — deployed
+      ansible.builtin.debug:
+        msg:
+          - "OGX / Llama Stack distribution 'rhoai-ogx' wired to {{ first_model.served_name }}"
+          - "External endpoint: {{ ogx_endpoint }}"
+          - "OpenAI-compatible:  {{ ogx_endpoint }}/v1/openai/v1/chat/completions"

@@ -1,0 +1,22 @@
+# Kubeconfig / credentials — never commit
+kubeconfig
+kubeconfig.*
+*.kubeconfig
+.env
+secret.sh
+*-creds.yaml
+
+# Ansible
+*.retry
+fact_cache/
+/tmp/ansible_facts
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

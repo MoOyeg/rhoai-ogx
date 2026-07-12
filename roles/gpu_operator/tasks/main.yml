@@ -1,0 +1,129 @@
+---
+# Install the NVIDIA GPU operator + ClusterPolicy — only when NVIDIA hardware is
+# present (NFD-labelled). No-op on clusters without NVIDIA GPUs.
+
+- name: GPU operator — count NVIDIA-labelled nodes
+  ansible.builtin.command: >-
+    oc get nodes -l feature.node.kubernetes.io/pci-10de.present=true
+    -o jsonpath={.items[*].metadata.name}
+  register: _nvidia_nodes
+  changed_when: false
+  failed_when: false
+
+- name: GPU operator — set presence fact
+  ansible.builtin.set_fact:
+    nvidia_present: "{{ (_nvidia_nodes.stdout | default('') | trim | length) > 0 }}"
+
+- name: GPU operator — no NVIDIA hardware; skipping
+  ansible.builtin.debug:
+    msg: >-
+      No NVIDIA GPU hardware detected by NFD. Skipping GPU operator install.
+      (RHOAI/OGX still install; model serving will be skipped unless a GPU appears.)
+  when: not (nvidia_present | bool)
+
+- name: GPU operator — install block (NVIDIA present)
+  when: nvidia_present | bool and (manage_gpu_operator | bool)
+  block:
+    - name: GPU operator — already Succeeded?
+      ansible.builtin.command: >-
+        oc get csv -n nvidia-gpu-operator
+        -o jsonpath={.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}
+      register: _gpu_phase0
+      changed_when: false
+      failed_when: false
+
+    - name: GPU operator — set already-installed fact
+      ansible.builtin.set_fact:
+        gpu_operator_installed: "{{ 'Succeeded' in (_gpu_phase0.stdout | default('')) }}"
+
+    - name: GPU operator — resolve channel (certified-operators catalog)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+      vars:
+        rc_pkg: gpu-operator-certified
+        rc_catalog: certified-operators
+        rc_override: "{{ gpu_operator_channel }}"
+      when: not (gpu_operator_installed | bool)
+
+    - name: GPU operator — namespace + OperatorGroup
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          - apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: nvidia-gpu-operator
+          - apiVersion: operators.coreos.com/v1
+            kind: OperatorGroup
+            metadata:
+              name: nvidia-gpu-operator-group
+              namespace: nvidia-gpu-operator
+            spec:
+              targetNamespaces:
+                - nvidia-gpu-operator
+      when: not (gpu_operator_installed | bool)
+
+    - name: GPU operator — Subscription (certified-operators)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: operators.coreos.com/v1alpha1
+          kind: Subscription
+          metadata:
+            name: gpu-operator-certified
+            namespace: nvidia-gpu-operator
+          spec:
+            channel: "{{ resolved_channel }}"
+            installPlanApproval: Automatic
+            name: gpu-operator-certified
+            source: certified-operators
+            sourceNamespace: openshift-marketplace
+      when: not (gpu_operator_installed | bool)
+
+    - name: GPU operator — wait for CSV to Succeed
+      ansible.builtin.command: >-
+        oc get csv -n nvidia-gpu-operator
+        -o jsonpath={.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}
+      register: _gpu_phase
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 15
+      until: "'Succeeded' in (_gpu_phase.stdout | default(''))"
+      when: not (gpu_operator_installed | bool)
+
+    - name: GPU operator — does a ClusterPolicy already exist?
+      ansible.builtin.command: oc get clusterpolicy gpu-cluster-policy
+      register: _cp
+      changed_when: false
+      failed_when: false
+
+    - name: GPU operator — create default ClusterPolicy
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'clusterpolicy.yaml.j2') | from_yaml }}"
+      when: _cp.rc != 0
+
+    - name: GPU operator — wait for driver + device plugin (first build can take 10-15 min)
+      ansible.builtin.shell: |
+        set -o pipefail
+        state=$(oc get clusterpolicy gpu-cluster-policy -o jsonpath='{.status.state}' 2>/dev/null)
+        nodes=$(oc get nodes -o json 2>/dev/null | python3 -c "
+        import json,sys
+        n=0
+        for node in json.load(sys.stdin)['items']:
+            if 'nvidia.com/gpu' in node['status'].get('allocatable', {}): n+=1
+        print(n)")
+        echo "${state:-?} ${nodes:-0}"
+      args:
+        executable: /bin/bash
+      register: _gpu_ready
+      changed_when: false
+      retries: 60
+      delay: 20
+      until: >-
+        (_gpu_ready.stdout.split(' ')[0] == 'ready') and
+        (_gpu_ready.stdout.split(' ')[1] | int > 0)
+
+    - name: GPU operator — ready
+      ansible.builtin.debug:
+        msg: "NVIDIA GPU operator ClusterPolicy is ready; nodes advertise nvidia.com/gpu."

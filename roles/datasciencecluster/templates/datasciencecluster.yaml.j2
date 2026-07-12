@@ -1,0 +1,23 @@
+apiVersion: datasciencecluster.opendatahub.io/v1
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+{% for c in dsc_valid_components %}
+{% if c == 'kserve' %}
+    kserve:
+      managementState: {{ 'Managed' if 'kserve' in managed_components else 'Removed' }}
+      defaultDeploymentMode: RawDeployment
+      serving:
+        managementState: Removed
+        name: knative-serving
+{% elif c == 'modelregistry' %}
+    modelregistry:
+      managementState: {{ 'Managed' if 'modelregistry' in managed_components else 'Removed' }}
+      registriesNamespace: rhoai-model-registries
+{% else %}
+    {{ c }}:
+      managementState: {{ 'Managed' if c in managed_components else 'Removed' }}
+{% endif %}
+{% endfor %}

@@ -1,0 +1,8 @@
+# Everything runs locally inside the container and talks to the target OpenShift
+# cluster over the mounted KUBECONFIG (via kubernetes.core / oc). There is exactly
+# one "host": the local runner.
+[target]
+localhost ansible_connection=local
+
+[target:vars]
+ansible_python_interpreter=/usr/bin/python3

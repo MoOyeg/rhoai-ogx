@@ -1,0 +1,89 @@
+---
+# Post-install verification summary. Read-only.
+- name: Validate RHOAI + OGX install
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+  tasks:
+    - name: Validate — RHOAI operator CSV
+      ansible.builtin.command: >-
+        oc get csv -n {{ rhoai_operator_namespace }}
+        -o jsonpath={.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}
+      register: _v_rhoai
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — DataScienceCluster status
+      ansible.builtin.command: >-
+        oc get datasciencecluster default-dsc
+        -o jsonpath={.status.conditions[?(@.type=="Available")].status}
+      register: _v_dsc
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — managed DSC components
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        oc get datasciencecluster default-dsc -o json 2>/dev/null |
+        python3 -c "import json,sys;
+        c=json.load(sys.stdin).get('spec',{}).get('components',{});
+        print(','.join(sorted(k for k,v in c.items() if isinstance(v,dict) and v.get('managementState')=='Managed')))"
+      args:
+        executable: /bin/bash
+      register: _v_components
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — OGX (llamastackoperator) managementState
+      ansible.builtin.command: >-
+        oc get datasciencecluster default-dsc
+        -o jsonpath={.spec.components.llamastackoperator.managementState}
+      register: _v_ogx
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — Gen AI Playground flag
+      ansible.builtin.command: >-
+        oc get odhdashboardconfig odh-dashboard-config -n {{ rhoai_applications_namespace }}
+        -o jsonpath={.spec.dashboardConfig.genAiStudio}
+      register: _v_genai
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — GPU nodes
+      ansible.builtin.command: >-
+        oc get nodes -o jsonpath={range .items[?(@.status.allocatable.nvidia\.com/gpu)]}{.metadata.name}{" "}{end}
+      register: _v_gpu
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — InferenceServices
+      ansible.builtin.command: "oc get inferenceservice -A --no-headers"
+      register: _v_isvc
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — RHOAI dashboard route
+      ansible.builtin.command: >-
+        oc get route rhods-dashboard -n {{ rhoai_applications_namespace }}
+        -o jsonpath=https://{.spec.host}
+      register: _v_route
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — summary
+      ansible.builtin.debug:
+        msg: |-
+          =================== rhoai-ogx validation ===================
+          RHOAI operator CSV:   {{ _v_rhoai.stdout | default('(not found)') | trim }}
+          DataScienceCluster:   Available={{ _v_dsc.stdout | default('(not found)') | trim }}
+          Managed components:   {{ _v_components.stdout | default('') | trim | default('(none)', true) }}
+          OGX (llamastack):     {{ _v_ogx.stdout | default('') | trim | default('(not set)', true) }}
+          Gen AI Playground:    {{ _v_genai.stdout | default('') | trim | default('(off)', true) }}
+          GPU nodes:            {{ _v_gpu.stdout | default('') | trim | default('(none)', true) }}
+          RHOAI dashboard:      {{ _v_route.stdout | default('') | trim | default('(not ready)', true) }}
+
+          InferenceServices:
+          {{ _v_isvc.stdout | default('(none)') }}
+          ===========================================================

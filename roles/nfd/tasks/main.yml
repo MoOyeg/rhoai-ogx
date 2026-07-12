@@ -1,0 +1,120 @@
+---
+# Install Node Feature Discovery so GPU nodes get hardware labels
+# (feature.node.kubernetes.io/pci-10de.present=true for NVIDIA).
+
+- name: NFD — already installed and Succeeded?
+  ansible.builtin.command: >-
+    oc get csv -n openshift-nfd
+    -o jsonpath={.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}
+  register: _nfd_phase0
+  changed_when: false
+  failed_when: false
+
+- name: NFD — set already-installed fact
+  ansible.builtin.set_fact:
+    nfd_installed: "{{ 'Succeeded' in (_nfd_phase0.stdout | default('')) }}"
+
+- name: NFD — resolve subscription channel
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+  vars:
+    rc_pkg: nfd
+    rc_catalog: redhat-operators
+    rc_override: "{{ nfd_channel }}"
+  when: not (nfd_installed | bool)
+
+- name: NFD — namespace + OperatorGroup (OwnNamespace)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      - apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: openshift-nfd
+      - apiVersion: operators.coreos.com/v1
+        kind: OperatorGroup
+        metadata:
+          name: openshift-nfd
+          namespace: openshift-nfd
+        spec:
+          # NFD only supports OwnNamespace install mode; an AllNamespaces OG makes
+          # the CSV land in UnsupportedOperatorGroup/Failed.
+          targetNamespaces:
+            - openshift-nfd
+  when: not (nfd_installed | bool)
+
+- name: NFD — Subscription
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: nfd
+        namespace: openshift-nfd
+      spec:
+        channel: "{{ resolved_channel }}"
+        installPlanApproval: Automatic
+        name: nfd
+        source: redhat-operators
+        sourceNamespace: openshift-marketplace
+  when: not (nfd_installed | bool)
+
+- name: NFD — wait for CSV to Succeed
+  ansible.builtin.command: >-
+    oc get csv -n openshift-nfd
+    -o jsonpath={.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}
+  register: _nfd_phase
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 10
+  until: "'Succeeded' in (_nfd_phase.stdout | default(''))"
+  when: not (nfd_installed | bool)
+
+- name: NFD — NodeFeatureDiscovery CR (labels GPUs via PCI vendor)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: nfd.openshift.io/v1
+      kind: NodeFeatureDiscovery
+      metadata:
+        name: nfd-instance
+        namespace: openshift-nfd
+      spec:
+        instance: ""
+        workerConfig:
+          configData: |
+            sources:
+              pci:
+                deviceClassWhitelist:
+                  - "0200"    # Network
+                  - "03"      # Display (includes NVIDIA/AMD GPUs)
+                  - "12"      # Processing accelerators
+                deviceLabelFields:
+                  - vendor
+
+- name: NFD — wait for nfd-worker DaemonSet to be ready
+  ansible.builtin.command: >-
+    oc get ds nfd-worker -n openshift-nfd
+    -o jsonpath={.status.numberReady}/{.status.desiredNumberScheduled}
+  register: _nfd_ds
+  changed_when: false
+  failed_when: false
+  retries: 24
+  delay: 10
+  until: >-
+    ('/' in (_nfd_ds.stdout | default(''))) and
+    (_nfd_ds.stdout.split('/')[0] | int) > 0 and
+    (_nfd_ds.stdout.split('/')[0] == _nfd_ds.stdout.split('/')[1])
+
+- name: NFD — nodes carrying the NVIDIA PCI label
+  ansible.builtin.command: >-
+    oc get nodes -l feature.node.kubernetes.io/pci-10de.present=true
+    -o jsonpath={.items[*].metadata.name}
+  register: _nvidia_labeled
+  changed_when: false
+  failed_when: false
+
+- name: NFD — report
+  ansible.builtin.debug:
+    msg: "NVIDIA-labelled nodes: {{ _nvidia_labeled.stdout | default('') | trim | default('(none)', true) }}"

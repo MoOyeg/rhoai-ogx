@@ -1,0 +1,15 @@
+---
+# Scan GPUs, auto-fit / choose a model, obtain the weights, and serve it on the
+# largest GPU (KServe + vLLM). Optionally wires the OGX distribution to it.
+#
+# Non-interactive example:
+#   ./ansible-runner.sh models \
+#     -e 'selected_models=RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic' \
+#     -e model_storage=modelcar
+- name: Scan GPUs and serve model(s)
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - gpu_scan
+    - model_serving

@@ -1,0 +1,12 @@
+---
+# Choose & enable RHOAI 3.5 "Develop" features (DataScienceCluster components)
+# and activate OGX (Llama Stack) + the Gen AI Playground.
+#
+# Interactive by default. Non-interactive example:
+#   ./ansible-runner.sh features -e 'rhoai_enabled_features=dashboard,workbenches,model_serving,ogx'
+- name: Enable RHOAI features + OGX
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - datasciencecluster

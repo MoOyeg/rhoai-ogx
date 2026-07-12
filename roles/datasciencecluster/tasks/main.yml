@@ -1,0 +1,163 @@
+---
+# Create the DSCInitialization + DataScienceCluster with the user-selected
+# "Develop" features, and activate OGX (Llama Stack) + the Gen AI Playground.
+
+- name: DSC — resolve enabled features
+  ansible.builtin.include_tasks: select_features.yml
+
+# --- Version-aware component discovery --------------------------------------
+- name: DSC — fetch the DataScienceCluster CRD
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: datascienceclusters.datasciencecluster.opendatahub.io
+  register: _dsc_crd
+
+- name: DSC — fail if the CRD is missing
+  ansible.builtin.fail:
+    msg: "DataScienceCluster CRD not found — is the RHOAI operator installed? Run: ./ansible-runner.sh operators"
+  when: _dsc_crd.resources | length == 0
+
+- name: DSC — extract the component keys this cluster's CRD supports
+  ansible.builtin.set_fact:
+    dsc_valid_components: >-
+      {{ (_dsc_crd.resources[0].spec.versions
+          | selectattr('storage', 'equalto', true) | first).schema.openAPIV3Schema.properties.spec.properties.components.properties.keys()
+         | list }}
+
+- name: DSC — map selected features to supported components
+  ansible.builtin.set_fact:
+    _managed_candidates: >-
+      {{ effective_features | map('extract', rhoai_feature_catalog, 'components')
+         | flatten | unique }}
+
+- name: DSC — compute Managed / Removed component sets
+  ansible.builtin.set_fact:
+    managed_components: "{{ _managed_candidates | intersect(dsc_valid_components) }}"
+    removed_components: "{{ dsc_valid_components | difference(_managed_candidates) }}"
+    ogx_enabled: "{{ 'ogx' in effective_features }}"
+
+- name: DSC — warn if OGX requested but llamastackoperator absent from CRD
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: 'ogx' was selected but this cluster's DataScienceCluster CRD has no
+      'llamastackoperator' component. OGX requires RHOAI 3.x. The rest of the
+      install will proceed without the OGX component.
+  when: ogx_enabled | bool and 'llamastackoperator' not in dsc_valid_components
+
+- name: DSC — component plan
+  ansible.builtin.debug:
+    msg:
+      - "Managed:  {{ managed_components | sort | join(', ') }}"
+      - "Removed:  {{ removed_components | sort | join(', ') }}"
+
+# --- DSCInitialization -------------------------------------------------------
+- name: DSCI — fetch the DSCInitialization CRD (for version-safe spec)
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: dscinitializations.dscinitialization.opendatahub.io
+  register: _dsci_crd
+  failed_when: false
+
+- name: DSCI — supported spec keys
+  ansible.builtin.set_fact:
+    dsci_valid_keys: >-
+      {{ ((_dsci_crd.resources[0].spec.versions
+           | selectattr('storage', 'equalto', true) | first).schema.openAPIV3Schema.properties.spec.properties.keys() | list)
+         if (_dsci_crd.resources | default([]) | length > 0) else [] }}
+
+- name: DSCI — build a minimal, version-safe spec
+  ansible.builtin.set_fact:
+    _dsci_spec: >-
+      {{ {}
+         | combine({'applicationsNamespace': rhoai_applications_namespace} if 'applicationsNamespace' in dsci_valid_keys else {})
+         | combine({'serviceMesh': {'managementState': 'Removed'}} if 'serviceMesh' in dsci_valid_keys else {}) }}
+
+- name: DSCI — list existing DSCInitializations
+  kubernetes.core.k8s_info:
+    api_version: dscinitialization.opendatahub.io/v1
+    kind: DSCInitialization
+  register: _dsci_list
+
+- name: DSCI — create default-dsci if none exists
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: dscinitialization.opendatahub.io/v1
+      kind: DSCInitialization
+      metadata:
+        name: default-dsci
+      spec: "{{ _dsci_spec }}"
+  when: _dsci_list.resources | length == 0
+
+- name: DSCI — resolve the active DSCI name
+  ansible.builtin.set_fact:
+    dsci_name: "{{ (_dsci_list.resources[0].metadata.name) if (_dsci_list.resources | length > 0) else 'default-dsci' }}"
+
+- name: DSCI — wait until Ready (best-effort; phase can lag)
+  ansible.builtin.command: "oc get dscinitialization {{ dsci_name }} -o jsonpath={.status.phase}"
+  register: _dsci_phase
+  changed_when: false
+  failed_when: false
+  retries: 40
+  delay: 15
+  until: "'Ready' in (_dsci_phase.stdout | default(''))"
+
+# --- DataScienceCluster ------------------------------------------------------
+- name: DSC — apply the DataScienceCluster with the selected components
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'datasciencecluster.yaml.j2') | from_yaml }}"
+
+- name: DSC — wait until Available / Ready
+  ansible.builtin.command: >-
+    oc get datasciencecluster default-dsc
+    -o jsonpath={.status.conditions[?(@.type=="Available")].status}|{.status.phase}
+  register: _dsc_status
+  changed_when: false
+  failed_when: false
+  retries: 60
+  delay: 15
+  until: >-
+    ('True' in (_dsc_status.stdout | default('')).split('|')[0]) or
+    ('Ready' in (_dsc_status.stdout | default('')).split('|')[1] | default(''))
+
+- name: DSC — status
+  ansible.builtin.debug:
+    msg: "DataScienceCluster status (Available|phase): {{ _dsc_status.stdout | default('unknown') }}"
+
+# --- OGX: Gen AI Playground dashboard flag -----------------------------------
+- name: OGX — enable the Gen AI Playground
+  when: ogx_enabled | bool and (ogx_enable_playground | bool) and 'llamastackoperator' in dsc_valid_components
+  block:
+    - name: OGX — wait for the OdhDashboardConfig to appear
+      ansible.builtin.command: >-
+        oc get odhdashboardconfig odh-dashboard-config -n {{ rhoai_applications_namespace }}
+      register: _odc
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: _odc.rc == 0
+
+    - name: OGX — set dashboardConfig.genAiStudio=true
+      kubernetes.core.k8s:
+        state: patched
+        definition:
+          apiVersion: opendatahub.io/v1alpha
+          kind: OdhDashboardConfig
+          metadata:
+            name: odh-dashboard-config
+            namespace: "{{ rhoai_applications_namespace }}"
+          spec:
+            dashboardConfig:
+              genAiStudio: true
+      when: _odc.rc == 0
+
+    - name: OGX — playground enabled
+      ansible.builtin.debug:
+        msg: >-
+          OGX activated: llamastackoperator is Managed and the Gen AI Playground
+          (genAiStudio) is enabled in the OpenShift AI dashboard.
+      when: _odc.rc == 0

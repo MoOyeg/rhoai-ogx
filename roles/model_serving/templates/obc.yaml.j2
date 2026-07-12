@@ -1,0 +1,8 @@
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: rhoai-ogx-models
+  namespace: {{ odf_namespace }}
+spec:
+  generateBucketName: rhoai-ogx-models
+  storageClassName: openshift-storage.noobaa.io

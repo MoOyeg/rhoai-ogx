@@ -1,0 +1,173 @@
+---
+# =============================================================================
+# rhoai-ogx — global configuration
+# =============================================================================
+# Everything here can be overridden at the command line with
+#   ./ansible-runner.sh <cmd> -e key=value
+# or by editing this file. Interactive prompts (feature/model/storage selection)
+# are ONLY shown when the corresponding variable is left undefined — passing it
+# via -e turns the run fully non-interactive (good for CI).
+
+# --- OpenShift / connection -------------------------------------------------
+# The container is launched with KUBECONFIG mounted + exported by ansible-runner.sh.
+# openshift_version only controls which `oc` client the image ships (build arg).
+openshift_version: "4.19"
+
+# --- Operator subscription channels ----------------------------------------
+# Leave empty ("") to auto-resolve the package's defaultChannel from the live
+# cluster catalog (packagemanifest), filtered to the correct catalog source.
+# Pin a value here only if you need a specific channel.
+rhoai_channel: ""            # rhods-operator      (source: redhat-operators)
+nfd_channel: ""              # nfd                 (source: redhat-operators)
+gpu_operator_channel: ""     # gpu-operator-certified (source: certified-operators)
+
+rhoai_operator_namespace: "redhat-ods-operator"
+rhoai_applications_namespace: "redhat-ods-applications"
+
+# Install the NVIDIA GPU operator + ClusterPolicy when NVIDIA hardware is found.
+# Set false to skip GPU-operator management entirely (e.g. it is managed elsewhere).
+manage_gpu_operator: true
+
+# =============================================================================
+# RHOAI 3.5 "Develop" feature catalog
+# =============================================================================
+# https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed/3.5 (#Develop)
+#
+# Each friendly feature maps to one or more DataScienceCluster component keys.
+# The datasciencecluster role reads the live DataScienceCluster CRD schema and
+# only sets managementState on the component keys that actually exist on this
+# cluster — so the same catalog works across the 2.x/3.x component renames
+# (e.g. datasciencepipelines -> aipipelines, trainingoperator -> trainer).
+#
+# `default: true` seeds the interactive prompt's default answer.
+# `always` features are forced Managed regardless of the prompt.
+rhoai_feature_catalog:
+  dashboard:
+    components: [dashboard]
+    always: true
+    description: "OpenShift AI dashboard / web console"
+  workbenches:
+    components: [workbenches]
+    default: true
+    description: "Workbenches — Jupyter / VS Code / RStudio IDEs"
+  pipelines:
+    components: [aipipelines, datasciencepipelines]
+    default: true
+    description: "Data Science / AI Pipelines (Kubeflow Pipelines)"
+  model_serving:
+    components: [kserve]
+    default: true
+    description: "KServe single-model serving (required to serve models & OGX)"
+  model_registry:
+    components: [modelregistry]
+    default: true
+    description: "Model Registry"
+  ogx:
+    components: [llamastackoperator]
+    default: true
+    description: "OGX / Llama Stack API server + Gen AI Playground"
+  feature_store:
+    components: [feastoperator]
+    default: false
+    description: "Feature Store (Feast)"
+  distributed_workloads:
+    components: [ray, kueue, codeflare]
+    default: false
+    description: "Distributed workloads — Ray + Kueue + CodeFlare"
+  training:
+    components: [trainingoperator, trainer]
+    default: false
+    description: "Model training operator (Kubeflow Trainer)"
+  model_monitoring:
+    components: [trustyai]
+    default: false
+    description: "Model monitoring / bias / explainability / guardrails (TrustyAI)"
+  multimodel_serving:
+    components: [modelmeshserving]
+    default: false
+    description: "Multi-model serving (ModelMesh)"
+  nim:
+    components: [nim]
+    default: false
+    description: "NVIDIA NIM model serving integration"
+
+# Serving depends on kserve; OGX (llamastackoperator) and NIM also require kserve.
+# Selecting any of these auto-forces the `model_serving` feature on.
+rhoai_features_requiring_kserve: [ogx, nim, multimodel_serving]
+
+# When `ogx` is enabled, also flip the dashboard Gen AI Playground flag
+# (OdhDashboardConfig.spec.dashboardConfig.genAiStudio: true).
+ogx_enable_playground: true
+# Optionally create a standalone LlamaStackDistribution (remote-vllm) wired to the
+# first served model, giving an external OGX/Llama Stack OpenAI-compatible route.
+ogx_deploy_distribution: true
+ogx_namespace: "ogx"
+
+# rhoai_enabled_features: leave UNDEFINED to prompt interactively. Set (comma list
+# or YAML list) via -e to run non-interactively, e.g.
+#   -e 'rhoai_enabled_features=dashboard,workbenches,model_serving,ogx'
+
+# =============================================================================
+# GPU scan / "largest GPU" selection
+# =============================================================================
+# Fraction of per-GPU VRAM budgeted for model *weights*; the rest is left for the
+# KV cache, CUDA graphs, activations and runtime overhead. 0.65 is conservative.
+gpu_weights_budget_fraction: 0.65
+# Pin the InferenceService to the selected largest-GPU node via nodeSelector.
+pin_model_to_largest_gpu_node: true
+
+# =============================================================================
+# Model serving
+# =============================================================================
+serving_namespace: "ai-serving"
+
+# vLLM ServingRuntime images (RHOAI-provided). Swap cuda->rocm for AMD GPUs.
+vllm_cuda_image: "quay.io/modh/vllm:rhoai-2.20-cuda"
+vllm_rocm_image: "quay.io/modh/vllm:rhoai-2.20-rocm"
+
+# RedHatAI quantized catalog (reasoning + instruct), ascending by weights size.
+# Fields: weights_gib, hf_repo, slug (modelcar/served-model-name base), tool_parser.
+# The model_serving role auto-fits the largest entry whose weights fit the GPU
+# VRAM budget, and offers the next-smaller as the alternative.
+model_catalog:
+  - { weights_gib: 2,  hf_repo: "RedHatAI/DeepSeek-R1-Distill-Qwen-1.5B-FP8-dynamic", slug: "deepseek-r1-distill-qwen-1-5b",  tool_parser: "hermes" }
+  - { weights_gib: 8,  hf_repo: "RedHatAI/DeepSeek-R1-Distill-Qwen-7B-FP8-dynamic",   slug: "deepseek-r1-distill-qwen-7b",   tool_parser: "hermes" }
+  - { weights_gib: 9,  hf_repo: "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",    slug: "llama-3-1-8b-instruct-fp8-dynamic", tool_parser: "llama3_json" }
+  - { weights_gib: 15, hf_repo: "RedHatAI/DeepSeek-R1-Distill-Qwen-14B-FP8-dynamic",  slug: "deepseek-r1-distill-qwen-14b",  tool_parser: "hermes" }
+  - { weights_gib: 35, hf_repo: "RedHatAI/DeepSeek-R1-Distill-Qwen-32B-FP8-dynamic",  slug: "deepseek-r1-distill-qwen-32b",  tool_parser: "hermes" }
+  - { weights_gib: 40, hf_repo: "RedHatAI/DeepSeek-R1-Distill-Llama-70B-quantized.w4a16", slug: "deepseek-r1-distill-llama-70b-w4a16", tool_parser: "llama3_json" }
+  - { weights_gib: 75, hf_repo: "RedHatAI/DeepSeek-R1-Distill-Llama-70B-FP8-dynamic", slug: "deepseek-r1-distill-llama-70b-fp8", tool_parser: "llama3_json" }
+
+# Guaranteed-present fallback (its modelcar always exists on registry.redhat.io).
+model_fallback_slug: "llama-3-1-8b-instruct-fp8-dynamic"
+model_fallback_hf_repo: "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic"
+
+# OCI modelcar registry + version tag used for the modelcar storage mode.
+modelcar_registry: "registry.redhat.io/rhelai1"
+modelcar_tag: "1.5"
+
+# selected_models: leave UNDEFINED to prompt (auto-fit shown as default). Set via -e
+# to a comma-separated list of HF repos (1-2) to run non-interactively.
+
+# --- Model weights storage backend -----------------------------------------
+# model_storage:
+#   auto      -> external S3 if provided; otherwise a 30s prompt (modelcar default | noobaa)
+#   modelcar  -> pull the OCI modelcar image (no S3, no Hugging Face download)
+#   noobaa    -> auto-create an ODF/Noobaa ObjectBucketClaim, stage HF -> S3
+#   external  -> stage HF -> the user-supplied external S3 bucket below
+model_storage: "auto"
+model_storage_prompt_seconds: 30
+
+# External S3 (only used when model_storage=external, or auto + these are set).
+# Providing s3_endpoint + s3_bucket makes `auto` choose external S3 without prompting.
+s3_endpoint: ""              # e.g. https://s3.example.com:9000  (scheme required)
+s3_bucket: ""
+s3_access_key: ""
+s3_secret_key: ""
+s3_region: "us-east-1"
+
+# Hugging Face token — only needed for gated repos (most RedHatAI models are public).
+hf_token: ""
+
+# ODF/Noobaa location (for the noobaa storage mode).
+odf_namespace: "openshift-storage"

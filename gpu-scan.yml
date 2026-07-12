@@ -1,0 +1,8 @@
+---
+# Scan the cluster for GPUs and report the largest one (read-only).
+- name: Scan cluster GPUs
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - gpu_scan

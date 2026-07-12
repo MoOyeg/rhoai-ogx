@@ -1,0 +1,67 @@
+---
+# Resolve which RHOAI "Develop" features to enable — interactive unless
+# rhoai_enabled_features was supplied via -e.
+
+- name: Features — show the catalog (interactive only)
+  ansible.builtin.debug:
+    msg: |-
+      Available RHOAI 3.5 "Develop" features:
+      {% for k, v in rhoai_feature_catalog.items() %}
+        - {{ "%-22s" | format(k) }} {{ v.description }}{{ ' [always on]' if v.always | default(false) else '' }}
+      {% endfor %}
+  when: rhoai_enabled_features is not defined
+
+- name: Features — compute default selection
+  ansible.builtin.set_fact:
+    _feature_default: >-
+      {{ rhoai_feature_catalog | dict2items
+         | selectattr('value.default', 'defined') | selectattr('value.default')
+         | map(attribute='key') | list | join(',') }}
+  when: rhoai_enabled_features is not defined
+
+- name: Features — prompt for selection
+  ansible.builtin.pause:
+    prompt: |-
+      Enter a comma-separated list of features to enable.
+      Press ENTER to accept the default: {{ _feature_default }}
+  register: _feature_reply
+  when: rhoai_enabled_features is not defined
+
+- name: Features — set rhoai_enabled_features from reply/default
+  ansible.builtin.set_fact:
+    rhoai_enabled_features: "{{ _reply if (_reply | length > 0) else _feature_default }}"
+  vars:
+    _reply: "{{ _feature_reply.user_input | default('') | trim }}"
+  when: rhoai_enabled_features is not defined
+
+# Normalise to a list (accepts a comma-string via -e or a real YAML list)
+- name: Features — normalise to a list
+  ansible.builtin.set_fact:
+    enabled_feature_list: >-
+      {{ (rhoai_enabled_features.split(',') if (rhoai_enabled_features is string)
+          else rhoai_enabled_features) | map('trim') | select | list }}
+
+- name: Features — validate feature names
+  ansible.builtin.assert:
+    that: item in rhoai_feature_catalog
+    fail_msg: >-
+      Unknown feature '{{ item }}'. Valid features:
+      {{ rhoai_feature_catalog.keys() | list | join(', ') }}
+  loop: "{{ enabled_feature_list }}"
+
+- name: Features — add always-on features
+  ansible.builtin.set_fact:
+    effective_features: >-
+      {{ (enabled_feature_list +
+          (rhoai_feature_catalog | dict2items
+           | selectattr('value.always', 'defined') | selectattr('value.always')
+           | map(attribute='key') | list)) | unique }}
+
+- name: Features — force model_serving when a kserve-dependent feature is selected
+  ansible.builtin.set_fact:
+    effective_features: "{{ (effective_features + ['model_serving']) | unique }}"
+  when: (effective_features | intersect(rhoai_features_requiring_kserve)) | length > 0
+
+- name: Features — final selection
+  ansible.builtin.debug:
+    msg: "Enabling features: {{ effective_features | sort | join(', ') }}"

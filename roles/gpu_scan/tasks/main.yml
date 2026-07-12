@@ -1,0 +1,80 @@
+---
+# Scan the cluster for GPUs, pick the largest (highest per-GPU VRAM), and set
+# facts consumed by the model_serving role. Idempotent / read-only.
+
+- name: GPU scan — enumerate GPU nodes
+  ansible.builtin.script: "files/scan_gpus.py"
+  args:
+    executable: python3
+  register: _gpu_scan
+  changed_when: false
+
+- name: GPU scan — parse results
+  ansible.builtin.set_fact:
+    gpu_inventory: "{{ _gpu_scan.stdout | from_json }}"
+
+- name: GPU scan — no GPUs found
+  when: gpu_inventory | length == 0
+  block:
+    - name: GPU scan — report none
+      ansible.builtin.debug:
+        msg: >-
+          No allocatable GPUs found on the cluster. Model serving will be skipped.
+          (Install GPU hardware + the GPU operator, or run ./ansible-runner.sh operators.)
+    - name: GPU scan — set has_gpu=false
+      ansible.builtin.set_fact:
+        has_gpu: false
+
+- name: GPU scan — select the largest GPU
+  when: gpu_inventory | length > 0
+  block:
+    - name: GPU scan — print the inventory table
+      ansible.builtin.debug:
+        msg: |-
+          Cluster GPU inventory:
+          {% for g in gpu_inventory | sort(attribute='memory_mib', reverse=true) %}
+            - {{ "%-16s" | format(g.node) }} {{ g.vendor }}  {{ "%-28s" | format(g.product) }} {{ (g.memory_mib / 1024) | round(1) }} GiB/GPU x{{ g.count }}
+          {% endfor %}
+
+    # Rank by per-GPU VRAM, then by count. The top entry is the "largest GPU".
+    - name: GPU scan — choose the highest-VRAM node
+      ansible.builtin.set_fact:
+        selected_gpu: >-
+          {{ (gpu_inventory | sort(attribute='count') | sort(attribute='memory_mib'))[-1] }}
+
+    # If GFD hasn't published the memory label yet, fall back to nvidia-smi on
+    # the chosen node (NVIDIA only).
+    - name: GPU scan — nvidia-smi fallback for VRAM (label missing)
+      ansible.builtin.command: >-
+        oc debug node/{{ selected_gpu.node }} -q --
+        chroot /host nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits
+      register: _smi
+      changed_when: false
+      failed_when: false
+      when: selected_gpu.memory_mib | int == 0 and selected_gpu.vendor == 'nvidia'
+
+    - name: GPU scan — apply nvidia-smi VRAM
+      ansible.builtin.set_fact:
+        selected_gpu: "{{ selected_gpu | combine({'memory_mib': (_smi.stdout_lines[0] | trim | int)}) }}"
+      when:
+        - selected_gpu.memory_mib | int == 0
+        - _smi is defined and (_smi.stdout_lines | default([]) | length) > 0
+
+    - name: GPU scan — publish selection facts
+      ansible.builtin.set_fact:
+        has_gpu: true
+        gpu_node: "{{ selected_gpu.node }}"
+        gpu_vendor: "{{ selected_gpu.vendor }}"
+        gpu_model: "{{ selected_gpu.product }}"
+        gpu_mem_mib: "{{ selected_gpu.memory_mib | int }}"
+        gpu_count: "{{ selected_gpu.count | int }}"
+        weights_budget_gib: >-
+          {{ ((selected_gpu.memory_mib | int) * (gpu_weights_budget_fraction | float)
+              * (selected_gpu.count | int) / 1024) | int }}
+
+    - name: GPU scan — selected largest GPU
+      ansible.builtin.debug:
+        msg:
+          - "Selected largest GPU: {{ gpu_model }} on node {{ gpu_node }} ({{ gpu_vendor }})"
+          - "Per-GPU VRAM: {{ (gpu_mem_mib | int / 1024) | round(1) }} GiB  x{{ gpu_count }} GPU(s)"
+          - "Model-weights budget: ~{{ weights_budget_gib }} GiB"

@@ -1,0 +1,39 @@
+apiVersion: serving.kserve.io/v1alpha1
+kind: ServingRuntime
+metadata:
+  name: vllm-{{ model.served_name }}
+  namespace: {{ serving_namespace }}
+  annotations:
+    openshift.io/display-name: "vLLM {{ gpu_vendor }} runtime ({{ model.served_name }})"
+    opendatahub.io/recommended-accelerators: '["{{ accel_resource }}"]'
+  labels:
+    opendatahub.io/dashboard: "true"
+spec:
+  annotations:
+    prometheus.io/port: "8080"
+    prometheus.io/path: "/metrics"
+  multiModel: false
+  supportedModelFormats:
+    - autoSelect: true
+      name: vLLM
+  containers:
+    - name: kserve-container
+      image: {{ vllm_image }}
+      command: [python, -m, vllm.entrypoints.openai.api_server]
+      args:
+        - "--port=8080"
+        - "--model=/mnt/models"
+        - "--max-model-len=16384"
+        - "--gpu_memory_utilization=0.9"
+        - "--served-model-name={{ '{{' }}.Name{{ '}}' }}"
+{% if (gpu_count | int) > 1 %}
+        - "--tensor-parallel-size={{ gpu_count }}"
+{% endif %}
+        - "--enable-auto-tool-choice"
+        - "--tool-call-parser={{ model.tool_parser }}"
+      env:
+        - name: HF_HOME
+          value: /tmp/hf_home
+      ports:
+        - containerPort: 8080
+          protocol: TCP

@@ -1,0 +1,72 @@
+---
+# Auto-fit models to the selected GPU's VRAM budget and let the user pick.
+
+- name: Models — models that fit the VRAM budget
+  ansible.builtin.set_fact:
+    fitting_models: "{{ model_catalog | selectattr('weights_gib', 'le', (weights_budget_gib | int)) | list }}"
+
+- name: Models — suggestions (largest that fits + next smaller)
+  ansible.builtin.set_fact:
+    suggestion1: "{{ fitting_models[-1] if (fitting_models | length > 0) else model_catalog[0] }}"
+    suggestion2: "{{ fitting_models[-2] if (fitting_models | length > 1) else (fitting_models[-1] if (fitting_models | length == 1) else model_catalog[0]) }}"
+
+- name: Models — warn if nothing fits the budget
+  ansible.builtin.debug:
+    msg: >-
+      No catalog model fits the ~{{ weights_budget_gib }} GiB weights budget for
+      {{ gpu_model }}. Suggesting the smallest model ({{ model_catalog[0].hf_repo }}),
+      which may still be tight — lower --max-model-len or add GPUs if it OOMs.
+  when: fitting_models | length == 0
+
+- name: Models — show suggestions + prompt (interactive only)
+  ansible.builtin.pause:
+    prompt: |-
+      GPU: {{ gpu_model }} ({{ (gpu_mem_mib | int / 1024) | round(1) }} GiB x{{ gpu_count }})  weights budget ~{{ weights_budget_gib }} GiB
+
+      Suggested models:
+        #1 (recommended): {{ suggestion1.hf_repo }}  (~{{ suggestion1.weights_gib }} GiB)
+        #2 (alternative): {{ suggestion2.hf_repo }}  (~{{ suggestion2.weights_gib }} GiB)
+
+      Models that fit:
+      {% for m in fitting_models %}
+        - {{ m.hf_repo }}  (~{{ m.weights_gib }} GiB)
+      {% endfor %}
+
+      Enter model HF repo(s) to serve, comma-separated (1-2).
+      Press ENTER to accept #1: {{ suggestion1.hf_repo }}
+  register: _model_reply
+  when: selected_models is not defined
+
+- name: Models — set selected_models from reply/default
+  ansible.builtin.set_fact:
+    selected_models: "{{ _reply if (_reply | length > 0) else suggestion1.hf_repo }}"
+  vars:
+    _reply: "{{ _model_reply.user_input | default('') | trim }}"
+  when: selected_models is not defined
+
+- name: Models — normalise to a list (max 2)
+  ansible.builtin.set_fact:
+    selected_model_list: >-
+      {{ ((selected_models.split(',') if (selected_models is string) else selected_models)
+          | map('trim') | select | list)[:2] }}
+
+- name: Models — build resolved model objects
+  ansible.builtin.set_fact:
+    selected_model_objs: "{{ (selected_model_objs | default([])) + [_obj] }}"
+  vars:
+    _match: "{{ model_catalog | selectattr('hf_repo', 'equalto', item) | list }}"
+    _served: "{{ (item.split('/')[-1] | lower | regex_replace('[._]', '-'))[:63] }}"
+    _slug: "{{ (_match[0].slug) if (_match | length > 0) else _served }}"
+    _parser: "{{ (_match[0].tool_parser) if (_match | length > 0) else 'llama3_json' }}"
+    _weights: "{{ (_match[0].weights_gib) if (_match | length > 0) else 0 }}"
+    _obj:
+      hf_repo: "{{ item }}"
+      slug: "{{ _slug }}"
+      served_name: "{{ _served }}"
+      tool_parser: "{{ _parser }}"
+      weights_gib: "{{ _weights }}"
+  loop: "{{ selected_model_list }}"
+
+- name: Models — selection
+  ansible.builtin.debug:
+    msg: "Will serve: {{ selected_model_objs | map(attribute='hf_repo') | join(', ') }}"

@@ -1,0 +1,6 @@
+---
+# Full install: operators -> features (+ OGX) -> GPU scan + model serving.
+# Facts (preflight, GPU scan) persist across these plays within one run.
+- import_playbook: operators.yml
+- import_playbook: features.yml
+- import_playbook: models.yml

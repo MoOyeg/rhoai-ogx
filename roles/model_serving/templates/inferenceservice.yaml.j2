@@ -1,0 +1,40 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: {{ model.served_name }}
+  namespace: {{ serving_namespace }}
+  annotations:
+    openshift.io/display-name: {{ model.served_name }}
+    serving.kserve.io/deploymentMode: RawDeployment
+  labels:
+    opendatahub.io/dashboard: "true"
+spec:
+  predictor:
+{% if storage_backend in ['noobaa', 'external'] %}
+    serviceAccountName: model-sa
+{% endif %}
+    minReplicas: 1
+    maxReplicas: 1
+{% if pin_model_to_largest_gpu_node | bool %}
+    nodeSelector:
+      kubernetes.io/hostname: {{ gpu_node }}
+{% endif %}
+    tolerations:
+      - key: {{ accel_resource }}
+        operator: Exists
+        effect: NoSchedule
+    model:
+      modelFormat:
+        name: vLLM
+      name: ""
+      runtime: vllm-{{ model.served_name }}
+      storageUri: "{{ model_storage_uri }}"
+      resources:
+        requests:
+          cpu: "2"
+          memory: "16Gi"
+          {{ accel_resource }}: "{{ gpu_count }}"
+        limits:
+          cpu: "8"
+          memory: "32Gi"
+          {{ accel_resource }}: "{{ gpu_count }}"

@@ -1,0 +1,116 @@
+---
+# Decide where the model weights come from: modelcar (OCI, no S3), an auto-created
+# ODF/Noobaa bucket, or a user-supplied external S3 bucket.
+#
+# Precedence (model_storage=auto): external S3 (if provided) -> 30s prompt
+# (modelcar default | noobaa). Explicit model_storage=modelcar|noobaa|external wins.
+
+- name: Storage — external S3 supplied?
+  ansible.builtin.set_fact:
+    _have_external_s3: "{{ (s3_endpoint | length > 0) and (s3_bucket | length > 0) }}"
+
+- name: Storage — resolve backend (non-prompt cases)
+  ansible.builtin.set_fact:
+    storage_backend: >-
+      {{ 'external' if (model_storage == 'external') else
+         ('modelcar' if (model_storage == 'modelcar') else
+          ('noobaa' if (model_storage == 'noobaa') else
+           ('external' if (model_storage == 'auto' and _have_external_s3) else ''))) }}
+
+- name: "Storage — timed choice (auto, no external S3): modelcar [default] or noobaa"
+  ansible.builtin.pause:
+    seconds: "{{ model_storage_prompt_seconds | int }}"
+    prompt: |-
+      No external S3 configured. Choose where to obtain/store model weights:
+        modelcar  (default) — pull the Red Hat OCI modelcar image, no S3 needed
+        noobaa              — stage from Hugging Face into an auto-created ODF/Noobaa bucket
+      You have {{ model_storage_prompt_seconds }}s (ENTER/timeout = modelcar):
+  register: _storage_reply
+  when: storage_backend | length == 0
+
+- name: Storage — apply timed choice
+  ansible.builtin.set_fact:
+    storage_backend: "{{ 'noobaa' if ((_storage_reply.user_input | default('') | trim | lower) == 'noobaa') else 'modelcar' }}"
+  when: storage_backend | length == 0
+
+- name: Storage — selected backend
+  ansible.builtin.debug:
+    msg: "Model storage backend: {{ storage_backend }}"
+
+# --- Noobaa: create an ObjectBucketClaim and read its credentials ------------
+- name: Storage — Noobaa bucket setup
+  when: storage_backend == 'noobaa'
+  block:
+    - name: Storage — verify Noobaa is Ready
+      ansible.builtin.command: "oc get noobaa noobaa -n {{ odf_namespace }} -o jsonpath={.status.phase}"
+      register: _noobaa
+      changed_when: false
+      failed_when: false
+
+    - name: Storage — fail if Noobaa absent
+      ansible.builtin.fail:
+        msg: >-
+          Noobaa is not Ready in {{ odf_namespace }} (got '{{ _noobaa.stdout | default('') }}').
+          Install ODF/Noobaa first, provide an external S3 (-e s3_endpoint=... -e s3_bucket=...),
+          or re-run choosing 'modelcar'.
+      when: "'Ready' not in (_noobaa.stdout | default(''))"
+
+    - name: Storage — create ObjectBucketClaim
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'obc.yaml.j2') | from_yaml }}"
+
+    - name: Storage — wait for OBC Bound
+      ansible.builtin.command: "oc get obc rhoai-ogx-models -n {{ odf_namespace }} -o jsonpath={.status.phase}"
+      register: _obc
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 5
+      until: "'Bound' in (_obc.stdout | default(''))"
+
+    - name: Storage — read bucket name + endpoint (ConfigMap)
+      ansible.builtin.command: >-
+        oc get configmap rhoai-ogx-models -n {{ odf_namespace }}
+        -o jsonpath={.data.BUCKET_NAME}|{.data.BUCKET_HOST}|{.data.BUCKET_PORT}
+      register: _obc_cm
+      changed_when: false
+
+    - name: Storage — read bucket credentials (Secret)
+      ansible.builtin.command: >-
+        oc get secret rhoai-ogx-models -n {{ odf_namespace }} -o json
+      register: _obc_secret
+      changed_when: false
+
+    - name: Storage — set Noobaa S3 facts
+      ansible.builtin.set_fact:
+        s3_final_bucket: "{{ _obc_cm.stdout.split('|')[0] }}"
+        s3_hostport: "{{ _obc_cm.stdout.split('|')[1] }}:{{ _obc_cm.stdout.split('|')[2] }}"
+        s3_final_endpoint: "https://{{ _obc_cm.stdout.split('|')[1] }}:{{ _obc_cm.stdout.split('|')[2] }}"
+        s3_usehttps: "1"
+        s3_final_region: "{{ s3_region }}"
+        s3_final_access: "{{ (_obc_secret.stdout | from_json).data.AWS_ACCESS_KEY_ID | b64decode }}"
+        s3_final_secret: "{{ (_obc_secret.stdout | from_json).data.AWS_SECRET_ACCESS_KEY | b64decode }}"
+
+# --- External S3: use the user-supplied values -------------------------------
+- name: Storage — external S3 facts
+  when: storage_backend == 'external'
+  block:
+    - name: Storage — validate external S3 inputs
+      ansible.builtin.assert:
+        that:
+          - s3_endpoint | length > 0
+          - s3_bucket | length > 0
+          - s3_access_key | length > 0
+          - s3_secret_key | length > 0
+        fail_msg: "model_storage=external requires s3_endpoint, s3_bucket, s3_access_key, s3_secret_key."
+
+    - name: Storage — set external S3 facts
+      ansible.builtin.set_fact:
+        s3_final_bucket: "{{ s3_bucket }}"
+        s3_final_endpoint: "{{ s3_endpoint }}"
+        s3_hostport: "{{ s3_endpoint | regex_replace('^https?://', '') }}"
+        s3_usehttps: "{{ '1' if s3_endpoint is search('^https://') else '0' }}"
+        s3_final_region: "{{ s3_region }}"
+        s3_final_access: "{{ s3_access_key }}"
+        s3_final_secret: "{{ s3_secret_key }}"

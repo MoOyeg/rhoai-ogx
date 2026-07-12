@@ -1,0 +1,55 @@
+---
+# Pre-flight checks shared by every playbook. Guarded so re-running across plays
+# in the same invocation is cheap (only the first play actually checks).
+
+- name: Preflight
+  when: not (preflight_done | default(false))
+  block:
+    - name: Preflight — KUBECONFIG is set
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'KUBECONFIG') | length > 0
+        fail_msg: >-
+          KUBECONFIG is not set inside the container. Launch via ./ansible-runner.sh
+          with `export KUBECONFIG=...` (or a ./kubeconfig file).
+
+    - name: Preflight — cluster is reachable (oc whoami)
+      ansible.builtin.command: oc whoami
+      register: _whoami
+      changed_when: false
+
+    - name: Preflight — capture OpenShift server version
+      ansible.builtin.command: oc version -o json
+      register: _ocver
+      changed_when: false
+      failed_when: false
+
+    - name: Preflight — record server version fact
+      ansible.builtin.set_fact:
+        ocp_server_version: >-
+          {{ (_ocver.stdout | from_json).openshiftVersion | default('unknown')
+             if _ocver.rc == 0 else 'unknown' }}
+
+    - name: Preflight — confirm cluster-admin (can create Subscriptions cluster-wide)
+      ansible.builtin.command: >-
+        oc auth can-i create subscriptions.operators.coreos.com -A
+      register: _cani
+      changed_when: false
+      failed_when: false
+
+    - name: Preflight — warn if not cluster-admin
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: `oc auth can-i create subscriptions -A` returned
+          '{{ _cani.stdout | trim }}'. Operator installs require cluster-admin.
+      when: (_cani.stdout | default('')) | trim != 'yes'
+
+    - name: Preflight — summary
+      ansible.builtin.debug:
+        msg:
+          - "Connected as: {{ _whoami.stdout | trim }}"
+          - "OpenShift server: {{ ocp_server_version }}"
+
+    - name: Preflight — mark done for this run
+      ansible.builtin.set_fact:
+        preflight_done: true

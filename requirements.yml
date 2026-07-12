@@ -1,0 +1,10 @@
+---
+# Ansible collections required by the rhoai-ogx playbooks.
+# Installed into the container image at build time (see Containerfile).
+collections:
+  - name: kubernetes.core
+    version: ">=3.0.0"
+  - name: community.general
+    version: ">=8.0.0"
+  - name: ansible.utils
+    version: ">=2.10.0"

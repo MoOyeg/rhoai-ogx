@@ -1,0 +1,13 @@
+---
+# Install the operators RHOAI/OGX need on an existing cluster:
+#   - Red Hat OpenShift AI (rhods-operator)
+#   - Node Feature Discovery (labels GPU nodes)
+#   - NVIDIA GPU operator + ClusterPolicy  (only if NVIDIA hardware is present)
+- name: Install RHOAI / OGX operators
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - rhoai_operator
+    - nfd
+    - gpu_operator

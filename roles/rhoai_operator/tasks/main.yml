@@ -1,0 +1,89 @@
+---
+# Install the Red Hat OpenShift AI operator (rhods-operator).
+# The DSCInitialization + DataScienceCluster are created later by the
+# datasciencecluster role.
+
+- name: RHOAI — is the operator CSV already Succeeded?
+  ansible.builtin.command: >-
+    oc get csv -n {{ rhoai_operator_namespace }} -o json
+  register: _rhoai_csvs
+  changed_when: false
+  failed_when: false
+
+- name: RHOAI — set already-installed fact
+  ansible.builtin.set_fact:
+    rhoai_installed: >-
+      {{ (_rhoai_csvs.stdout | default('{}') | from_json).get('items', [])
+         | selectattr('metadata.name', 'search', 'rhods-operator')
+         | selectattr('status.phase', 'defined')
+         | selectattr('status.phase', 'equalto', 'Succeeded')
+         | list | length > 0 }}
+
+- name: RHOAI — already installed
+  ansible.builtin.debug:
+    msg: "rhods-operator CSV already Succeeded — skipping operator install."
+  when: rhoai_installed | bool
+
+- name: RHOAI — resolve subscription channel
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+  vars:
+    rc_pkg: rhods-operator
+    rc_catalog: redhat-operators
+    rc_override: "{{ rhoai_channel }}"
+  when: not (rhoai_installed | bool)
+
+- name: RHOAI — namespace + OperatorGroup
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      - apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: "{{ rhoai_operator_namespace }}"
+      - apiVersion: operators.coreos.com/v1
+        kind: OperatorGroup
+        metadata:
+          name: rhods-operator
+          namespace: "{{ rhoai_operator_namespace }}"
+  when: not (rhoai_installed | bool)
+
+- name: RHOAI — Subscription
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: rhods-operator
+        namespace: "{{ rhoai_operator_namespace }}"
+      spec:
+        channel: "{{ resolved_channel }}"
+        installPlanApproval: Automatic
+        name: rhods-operator
+        source: redhat-operators
+        sourceNamespace: openshift-marketplace
+  when: not (rhoai_installed | bool)
+
+- name: RHOAI — wait for operator CSV to Succeed
+  ansible.builtin.command: >-
+    oc get csv -n {{ rhoai_operator_namespace }}
+    -o jsonpath={.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}
+  register: _rhoai_phase
+  changed_when: false
+  failed_when: false
+  retries: 40
+  delay: 15
+  until: "'Succeeded' in (_rhoai_phase.stdout | default(''))"
+  when: not (rhoai_installed | bool)
+
+- name: RHOAI — confirm the DataScienceCluster CRD is registered
+  ansible.builtin.command: oc get crd datascienceclusters.datasciencecluster.opendatahub.io
+  register: _dsc_crd
+  changed_when: false
+  retries: 20
+  delay: 10
+  until: _dsc_crd.rc == 0
+
+- name: RHOAI — operator ready
+  ansible.builtin.debug:
+    msg: "RHOAI operator is installed; DataScienceCluster CRD present."

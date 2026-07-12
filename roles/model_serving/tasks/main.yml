@@ -1,0 +1,107 @@
+---
+# Suggest/select model(s), obtain the weights, and serve them on the largest GPU.
+# Requires the gpu_scan role to have run first (sets has_gpu + GPU facts).
+
+- name: Model serving — no GPU; skipping
+  ansible.builtin.debug:
+    msg: >-
+      No allocatable GPU was selected by the scan — skipping model serving.
+      RHOAI/OGX are still installed. Add a GPU (and run ./ansible-runner.sh operators),
+      then run ./ansible-runner.sh models.
+  when: not (has_gpu | default(false) | bool)
+
+- name: Model serving — run
+  when: has_gpu | default(false) | bool
+  block:
+    - name: Model serving — select models (auto-fit + prompt)
+      ansible.builtin.include_tasks: select_models.yml
+
+    - name: Model serving — accelerator facts
+      ansible.builtin.set_fact:
+        accel_resource: "{{ 'amd.com/gpu' if gpu_vendor == 'amd' else 'nvidia.com/gpu' }}"
+        vllm_image: "{{ vllm_rocm_image if gpu_vendor == 'amd' else vllm_cuda_image }}"
+
+    - name: Model serving — resolve storage backend
+      ansible.builtin.include_tasks: resolve_storage.yml
+
+    - name: Model serving — serving namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: project.openshift.io/v1
+          kind: Project
+          metadata:
+            name: "{{ serving_namespace }}"
+            labels:
+              kubernetes.io/metadata.name: "{{ serving_namespace }}"
+              modelmesh-enabled: "false"        # force KServe raw-deployment (not ModelMesh)
+              opendatahub.io/dashboard: "true"
+            annotations:
+              openshift.io/display-name: "{{ serving_namespace }}"
+
+    # S3 modes need staging credentials + a KServe storage Secret/SA (created once).
+    - name: Model serving — S3 credentials + KServe storage secret
+      when: storage_backend in ['noobaa', 'external']
+      block:
+        - name: Model serving — hf-token secret (for gated repos)
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: hf-token
+                namespace: "{{ serving_namespace }}"
+              type: Opaque
+              stringData:
+                HF_TOKEN: "{{ hf_token }}"
+
+        - name: Model serving — staging-job S3 creds secret
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: model-s3-creds
+                namespace: "{{ serving_namespace }}"
+              type: Opaque
+              stringData:
+                AWS_ACCESS_KEY_ID: "{{ s3_final_access }}"
+                AWS_SECRET_ACCESS_KEY: "{{ s3_final_secret }}"
+                AWS_ENDPOINT_URL: "{{ s3_final_endpoint }}"
+                AWS_S3_BUCKET: "{{ s3_final_bucket }}"
+                AWS_DEFAULT_REGION: "{{ s3_final_region }}"
+
+        - name: Model serving — KServe storage Secret + ServiceAccount
+          kubernetes.core.k8s:
+            state: present
+            definition: "{{ lookup('template', 's3_secret.yaml.j2') | from_yaml }}"
+
+    - name: Model serving — stage + serve each selected model
+      ansible.builtin.include_tasks: stage_and_serve.yml
+      loop: "{{ selected_model_objs }}"
+      loop_control:
+        loop_var: model
+        label: "{{ model.served_name }}"
+
+    - name: Model serving — optionally wire the OGX distribution
+      ansible.builtin.include_tasks: ogx_distribution.yml
+      when: ogx_deploy_distribution | bool
+
+    - name: Model serving — summary
+      ansible.builtin.debug:
+        msg: |-
+          ================= Model serving summary =================
+          Largest GPU:  {{ gpu_model }} on {{ gpu_node }} ({{ (gpu_mem_mib | int / 1024) | round(1) }} GiB x{{ gpu_count }})
+          Storage:      {{ storage_backend }}
+          {% for m in served_models | default([]) %}
+          - {{ m.served_name }}
+              source:   {{ m.storage_uri }}
+              endpoint: {{ m.endpoint }}
+              ready:    {{ m.ready }}   smoke-test: {{ 'ok' if m.smoke_ok else 'see logs' }}
+          {% endfor %}
+          {% if ogx_endpoint is defined %}
+          OGX endpoint: {{ ogx_endpoint }}
+          {% endif %}
+          =========================================================

@@ -1,0 +1,124 @@
+---
+# Per-model: resolve the storageUri (modelcar or S3), stage if needed, then
+# deploy the vLLM ServingRuntime + InferenceService and smoke-test it.
+# loop_var: model  (from selected_model_objs)
+
+# --- modelcar path -----------------------------------------------------------
+- name: "{{ model.served_name }} — probe modelcar image"
+  ansible.builtin.command: "oc image info {{ modelcar_registry }}/modelcar-{{ model.slug }}:{{ modelcar_tag }}"
+  register: _mc
+  changed_when: false
+  failed_when: false
+  when: storage_backend == 'modelcar'
+
+- name: "{{ model.served_name }} — use requested modelcar"
+  ansible.builtin.set_fact:
+    model_storage_uri: "oci://{{ modelcar_registry }}/modelcar-{{ model.slug }}:{{ modelcar_tag }}"
+  when: storage_backend == 'modelcar' and _mc.rc == 0
+
+- name: "{{ model.served_name }} — modelcar unverified; fall back to guaranteed model"
+  ansible.builtin.set_fact:
+    model_storage_uri: "oci://{{ modelcar_registry }}/modelcar-{{ model_fallback_slug }}:{{ modelcar_tag }}"
+  when: storage_backend == 'modelcar' and _mc.rc != 0
+
+- name: "{{ model.served_name }} — modelcar fallback notice"
+  ansible.builtin.debug:
+    msg: >-
+      No modelcar found/verifiable for '{{ model.slug }}'. Falling back to the
+      guaranteed model '{{ model_fallback_slug }}' (Llama-3.1-8B, needs ~24 GiB GPU).
+      To serve '{{ model.hf_repo }}' exactly, re-run with -e model_storage=noobaa
+      (or provide an external S3) to stage it from Hugging Face.
+  when: storage_backend == 'modelcar' and _mc.rc != 0
+
+# --- S3 staging path (noobaa / external) -------------------------------------
+- name: "{{ model.served_name }} — S3 staging"
+  when: storage_backend in ['noobaa', 'external']
+  block:
+    - name: "{{ model.served_name }} — staging job vars"
+      ansible.builtin.set_fact:
+        stage_job_name: "{{ ('stage-' + model.served_name)[:52] }}"
+        stage_scratch_gib: "{{ [ ((model.weights_gib | int) * 2 + 20), 30 ] | max }}"
+        model_storage_uri: "s3://{{ s3_final_bucket }}/{{ model.slug }}/"
+
+    - name: "{{ model.served_name }} — remove any prior staging job"
+      kubernetes.core.k8s:
+        state: absent
+        api_version: batch/v1
+        kind: Job
+        name: "{{ stage_job_name }}"
+        namespace: "{{ serving_namespace }}"
+        wait: true
+
+    - name: "{{ model.served_name }} — launch HF -> S3 staging job"
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'staging_job.yaml.j2') | from_yaml }}"
+
+    - name: "{{ model.served_name }} — wait for staging job to complete"
+      ansible.builtin.command: >-
+        oc wait --for=condition=Complete job/{{ stage_job_name }}
+        -n {{ serving_namespace }} --timeout=120m
+      changed_when: false
+
+# --- serve -------------------------------------------------------------------
+- name: "{{ model.served_name }} — vLLM ServingRuntime"
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'servingruntime.yaml.j2') | from_yaml }}"
+
+- name: "{{ model.served_name }} — InferenceService"
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'inferenceservice.yaml.j2') | from_yaml }}"
+
+- name: "{{ model.served_name }} — wait until Ready"
+  ansible.builtin.command: >-
+    oc get inferenceservice {{ model.served_name }} -n {{ serving_namespace }}
+    -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+  register: _isvc_ready
+  changed_when: false
+  failed_when: false
+  retries: 80
+  delay: 15
+  until: "'True' in (_isvc_ready.stdout | default(''))"
+
+- name: "{{ model.served_name }} — endpoint"
+  ansible.builtin.set_fact:
+    _endpoint: "http://{{ model.served_name }}-predictor.{{ serving_namespace }}.svc.cluster.local:8080/v1"
+
+- name: "{{ model.served_name }} — smoke test /chat/completions"
+  ansible.builtin.command: >-
+    oc run smoketest-{{ model.served_name[:30] }} --rm -i --restart=Never
+    -n {{ serving_namespace }}
+    --image=registry.access.redhat.com/ubi9/ubi-minimal --
+    curl -sk {{ _endpoint }}/chat/completions
+    -H "Content-Type: application/json"
+    -d {{ _smoke_body | to_json | quote }}
+  vars:
+    _smoke_body:
+      model: "{{ model.served_name }}"
+      messages:
+        - { role: user, content: "Reply with the single word OK." }
+      max_tokens: 10
+  register: _smoke
+  changed_when: false
+  failed_when: false
+  when: "'True' in (_isvc_ready.stdout | default(''))"
+
+- name: "{{ model.served_name }} — record served model"
+  ansible.builtin.set_fact:
+    served_models: >-
+      {{ (served_models | default([])) + [ {
+           'served_name': model.served_name,
+           'hf_repo': model.hf_repo,
+           'storage_uri': model_storage_uri,
+           'endpoint': _endpoint,
+           'ready': ('True' in (_isvc_ready.stdout | default(''))),
+           'smoke_ok': (_smoke.rc | default(1)) == 0
+         } ] }}
+
+- name: "{{ model.served_name }} — status"
+  ansible.builtin.debug:
+    msg: >-
+      {{ model.served_name }}: ready={{ 'True' in (_isvc_ready.stdout | default('')) }}
+      source={{ model_storage_uri }} endpoint={{ _endpoint }}
