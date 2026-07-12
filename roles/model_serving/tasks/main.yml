@@ -76,7 +76,7 @@
         - name: Model serving — KServe storage Secret + ServiceAccount
           kubernetes.core.k8s:
             state: present
-            definition: "{{ lookup('template', 's3_secret.yaml.j2') | from_yaml }}"
+            definition: "{{ lookup('template', 's3_secret.yaml.j2') | from_yaml_all | list }}"
 
     - name: Model serving — stage + serve each selected model
       ansible.builtin.include_tasks: stage_and_serve.yml

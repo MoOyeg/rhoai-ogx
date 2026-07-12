@@ -88,7 +88,7 @@
 
 - name: "{{ model.served_name }} — smoke test /chat/completions"
   ansible.builtin.command: >-
-    oc run smoketest-{{ model.served_name[:30] }} --rm -i --restart=Never
+    oc run smoketest-{{ model.served_name[:30] | regex_replace('-+$', '') }} --rm -i --restart=Never
     -n {{ serving_namespace }}
     --image=registry.access.redhat.com/ubi9/ubi-minimal --
     curl -sk {{ _endpoint }}/chat/completions
