@@ -54,11 +54,39 @@
         state: present
         definition: "{{ lookup('template', 'staging_job.yaml.j2') | from_yaml }}"
 
-    - name: "{{ model.served_name }} — wait for staging job to complete"
-      ansible.builtin.command: >-
-        oc wait --for=condition=Complete job/{{ stage_job_name }}
-        -n {{ serving_namespace }} --timeout=120m
-      changed_when: false
+    # Poll for Complete OR Failed so a failed staging Job fails the play fast
+    # instead of blocking on `oc wait --for=Complete` for the full timeout.
+    - name: "{{ model.served_name }} — wait for staging job (fail fast on error)"
+      block:
+        - name: "{{ model.served_name }} — poll staging job conditions"
+          ansible.builtin.shell: |
+            for i in $(seq 1 240); do
+              c=$(oc get job {{ stage_job_name }} -n {{ serving_namespace }} \
+                    -o jsonpath='{.status.conditions[*].type}' 2>/dev/null)
+              case "$c" in
+                *Complete*) echo COMPLETE; exit 0;;
+                *Failed*)   echo FAILED;   exit 1;;
+              esac
+              sleep 30
+            done
+            echo TIMEOUT; exit 1
+          args:
+            executable: /bin/bash
+          register: _stage_wait
+          changed_when: false
+      rescue:
+        - name: "{{ model.served_name }} — capture staging job logs"
+          ansible.builtin.command: >-
+            oc logs -n {{ serving_namespace }} job/{{ stage_job_name }} --tail=40
+          register: _stage_logs
+          changed_when: false
+          failed_when: false
+        - name: "{{ model.served_name }} — fail with staging logs"
+          ansible.builtin.fail:
+            msg: |-
+              Staging job {{ stage_job_name }} did not complete ({{ _stage_wait.stdout | default('?') }}).
+              Last logs:
+              {{ _stage_logs.stdout | default('(no logs)') }}
 
 # --- serve -------------------------------------------------------------------
 - name: "{{ model.served_name }} — vLLM ServingRuntime"

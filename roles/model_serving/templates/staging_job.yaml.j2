@@ -23,25 +23,41 @@ spec:
                 hf download "{{ model.hf_repo }}" --local-dir /scratch/model
               fi
               python3 - <<'PY'
-              import os, boto3
+              import os, time, boto3
               from botocore.config import Config
+              from boto3.s3.transfer import TransferConfig
               s3 = boto3.client(
                   "s3",
                   endpoint_url=os.environ["AWS_ENDPOINT_URL"],
                   aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
                   aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
                   region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-                  config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"),
+                  config=Config(s3={"addressing_style": "path"}, signature_version="s3v4",
+                                retries={"max_attempts": 5, "mode": "standard"}),
                   verify=False,
               )
+              # Noobaa/pv-pool multipart UploadPart intermittently returns
+              # InvalidBucketState. Force single-part PutObject for files < 5 GiB
+              # (single-threaded), and retry transient bucket-state errors.
+              tc = TransferConfig(multipart_threshold=5 * 1024**3,
+                                  multipart_chunksize=5 * 1024**3,
+                                  max_concurrency=1, use_threads=False)
               bucket = os.environ["AWS_S3_BUCKET"]
               prefix = "{{ model.slug }}/"
               for root, _, files in os.walk("/scratch/model"):
                   for f in files:
                       path = os.path.join(root, f)
                       key = prefix + os.path.relpath(path, "/scratch/model")
-                      print(f"  uploading {key}")
-                      s3.upload_file(path, bucket, key)
+                      print(f"  uploading {key}", flush=True)
+                      for attempt in range(1, 6):
+                          try:
+                              s3.upload_file(path, bucket, key, Config=tc)
+                              break
+                          except Exception as e:
+                              if attempt == 5:
+                                  raise
+                              print(f"    retry {attempt} after error: {e}", flush=True)
+                              time.sleep(10 * attempt)
               PY
           envFrom:
             - secretRef:
