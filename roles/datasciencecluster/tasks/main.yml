@@ -113,7 +113,7 @@
 - name: DSC — wait until Available / Ready
   ansible.builtin.command: >-
     oc get datasciencecluster default-dsc
-    -o jsonpath={.status.conditions[?(@.type=="Available")].status}|{.status.phase}
+    -o jsonpath='{.status.conditions[?(@.type=="Available")].status}|{.status.phase}'
   register: _dsc_status
   changed_when: false
   failed_when: false

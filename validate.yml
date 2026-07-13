@@ -9,15 +9,14 @@
     - name: Validate — RHOAI operator CSV
       ansible.builtin.command: >-
         oc get csv -n {{ rhoai_operator_namespace }}
-        -o jsonpath={.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}
+        -o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}'
       register: _v_rhoai
       changed_when: false
       failed_when: false
 
     - name: Validate — DataScienceCluster status
       ansible.builtin.command: >-
-        oc get datasciencecluster default-dsc
-        -o jsonpath={.status.conditions[?(@.type=="Available")].status}
+        oc get datasciencecluster default-dsc -o jsonpath='{.status.phase}'
       register: _v_dsc
       changed_when: false
       failed_when: false
@@ -53,7 +52,8 @@
 
     - name: Validate — GPU nodes
       ansible.builtin.command: >-
-        oc get nodes -o jsonpath={range .items[?(@.status.allocatable.nvidia\.com/gpu)]}{.metadata.name}{" "}{end}
+        oc get nodes
+        -o jsonpath='{range .items[?(@.status.allocatable.nvidia\.com/gpu)]}{.metadata.name} {end}'
       register: _v_gpu
       changed_when: false
       failed_when: false
@@ -77,7 +77,7 @@
         msg: |-
           =================== rhoai-ogx validation ===================
           RHOAI operator CSV:   {{ _v_rhoai.stdout | default('(not found)') | trim }}
-          DataScienceCluster:   Available={{ _v_dsc.stdout | default('(not found)') | trim }}
+          DataScienceCluster:   phase={{ _v_dsc.stdout | default('(not found)') | trim }}
           Managed components:   {{ _v_components.stdout | default('') | trim | default('(none)', true) }}
           OGX (llamastack):     {{ _v_ogx.stdout | default('') | trim | default('(not set)', true) }}
           Gen AI Playground:    {{ _v_genai.stdout | default('') | trim | default('(off)', true) }}

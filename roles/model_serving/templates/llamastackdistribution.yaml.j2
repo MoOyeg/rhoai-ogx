@@ -7,7 +7,11 @@ spec:
   replicas: 1
   server:
     distribution:
-      name: remote-vllm
+{% if (ogx_distribution_image | default('')) | length > 0 %}
+      image: "{{ ogx_distribution_image }}"
+{% else %}
+      name: "{{ ogx_distribution_name | default('remote-vllm') }}"
+{% endif %}
     containerSpec:
       port: 8321
       env:
@@ -21,5 +25,7 @@ spec:
           value: "false"
         - name: VLLM_MAX_TOKENS
           value: "8192"
+{% if (ogx_storage_size | default('')) | length > 0 %}
     storage:
-      size: 20Gi
+      size: {{ ogx_storage_size }}
+{% endif %}

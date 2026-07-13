@@ -27,7 +27,7 @@
     - name: GPU operator — already Succeeded?
       ansible.builtin.command: >-
         oc get csv -n nvidia-gpu-operator
-        -o jsonpath={.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}
+        -o jsonpath='{.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}'
       register: _gpu_phase0
       changed_when: false
       failed_when: false
@@ -82,7 +82,7 @@
     - name: GPU operator — wait for CSV to Succeed
       ansible.builtin.command: >-
         oc get csv -n nvidia-gpu-operator
-        -o jsonpath={.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}
+        -o jsonpath='{.items[?(@.spec.displayName=="NVIDIA GPU Operator")].status.phase}'
       register: _gpu_phase
       changed_when: false
       failed_when: false

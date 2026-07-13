@@ -9,20 +9,53 @@
   changed_when: false
   failed_when: false
 
-- name: OGX — pick the first ready served model
+# Prefer a served model whose InferenceService is Ready; otherwise fall back to
+# the first served model (the LlamaStackDistribution can point at its predictor
+# URL and will connect once vLLM is up). Always resolves to a dict ({} if none).
+- name: OGX — served models that are Ready
   ansible.builtin.set_fact:
-    first_model: "{{ (served_models | default([]) | selectattr('ready') | list | first) | default(None) }}"
+    _ready_models: "{{ served_models | default([]) | selectattr('ready') | list }}"
+
+- name: OGX — pick the served model to wire OGX to
+  ansible.builtin.set_fact:
+    first_model: >-
+      {{ (_ready_models | first) if (_ready_models | length > 0)
+         else ((served_models | default([]) | first) if (served_models | default([]) | length > 0) else {}) }}
+
+- name: OGX — selection debug
+  ansible.builtin.debug:
+    msg: "served_models={{ served_models | default([]) | length }} ready={{ _ready_models | length }} first_model_type={{ first_model | type_debug }}"
 
 - name: OGX — skip (prereqs not met)
   ansible.builtin.debug:
     msg: >-
-      Skipping OGX LlamaStackDistribution — {{ 'no ready served model' if (first_model is none)
+      Skipping OGX LlamaStackDistribution — {{ 'no served model' if ((first_model | length) == 0)
       else 'llamastackdistributions CRD not found (enable the ogx feature first)' }}.
-  when: _lsd_crd.rc != 0 or (first_model is none)
+  when: _lsd_crd.rc != 0 or ((first_model | length) == 0)
 
 - name: OGX — deploy the LlamaStackDistribution
-  when: _lsd_crd.rc == 0 and (first_model is not none)
+  when: _lsd_crd.rc == 0 and ((first_model | length) > 0)
   block:
+    # The RHOAI-managed OGX operator only accepts its own distribution image
+    # (distribution.name templates like "remote-vllm" are rejected). Discover the
+    # RH distribution image the operator advertises; fall back to a name if absent.
+    - name: OGX — discover the operator's RH distribution image
+      ansible.builtin.shell: |
+        for ns in {{ rhoai_applications_namespace }} llama-stack-k8s-operator-system; do
+          img=$(oc get deploy llama-stack-k8s-operator-controller-manager -n "$ns" \
+            -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="RELATED_IMAGE_RH_DISTRIBUTION")].value}' 2>/dev/null)
+          if [ -n "$img" ]; then echo "$img"; break; fi
+        done
+      args:
+        executable: /bin/bash
+      register: _ogx_img
+      changed_when: false
+      failed_when: false
+
+    - name: OGX — set distribution image fact
+      ansible.builtin.set_fact:
+        ogx_distribution_image: "{{ _ogx_img.stdout | trim }}"
+
     - name: OGX — namespace
       kubernetes.core.k8s:
         state: present
@@ -40,7 +73,7 @@
     - name: OGX — wait until Ready
       ansible.builtin.command: >-
         oc get llamastackdistribution rhoai-ogx -n {{ ogx_namespace }}
-        -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
       register: _lsd_ready
       changed_when: false
       failed_when: false

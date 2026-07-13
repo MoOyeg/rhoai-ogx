@@ -98,10 +98,22 @@ rhoai_features_requiring_kserve: [ogx, nim, multimodel_serving]
 # When `ogx` is enabled, also flip the dashboard Gen AI Playground flag
 # (OdhDashboardConfig.spec.dashboardConfig.genAiStudio: true).
 ogx_enable_playground: true
-# Optionally create a standalone LlamaStackDistribution (remote-vllm) wired to the
-# first served model, giving an external OGX/Llama Stack OpenAI-compatible route.
-ogx_deploy_distribution: true
+# OGX is "activated" by the operator + Gen AI Playground above — that is the
+# supported way to consume OGX in RHOAI 3.x (the dashboard provisions a
+# per-project Llama Stack for the playground).
+#
+# Optionally ALSO create a standalone LlamaStackDistribution wired to the first
+# served model, exposing an external OpenAI-compatible Llama Stack route. This is
+# an advanced add-on and is OFF by default because the Red Hat distribution image
+# (RELATED_IMAGE_RH_DISTRIBUTION, odh-llama-stack-core) requires a PostgreSQL
+# backend — enable it only when you have a Postgres-backed llama-stack config.
+ogx_deploy_distribution: false
 ogx_namespace: "ogx"
+# PVC size for the standalone OGX/Llama Stack distribution. Leave empty to run
+# without a PVC (works on clusters with no default StorageClass — the CRD does
+# not accept a storageClassName). Set e.g. "20Gi" only if a default StorageClass
+# exists and you want persistent agent/eval state.
+ogx_storage_size: ""
 
 # rhoai_enabled_features: leave UNDEFINED to prompt interactively. Set (comma list
 # or YAML list) via -e to run non-interactively, e.g.

@@ -67,7 +67,7 @@
 - name: RHOAI — wait for operator CSV to Succeed
   ansible.builtin.command: >-
     oc get csv -n {{ rhoai_operator_namespace }}
-    -o jsonpath={.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}
+    -o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}'
   register: _rhoai_phase
   changed_when: false
   failed_when: false

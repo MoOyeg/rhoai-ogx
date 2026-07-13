@@ -102,11 +102,11 @@
 - name: "{{ model.served_name }} — wait until Ready"
   ansible.builtin.command: >-
     oc get inferenceservice {{ model.served_name }} -n {{ serving_namespace }}
-    -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
   register: _isvc_ready
   changed_when: false
   failed_when: false
-  retries: 80
+  retries: 160
   delay: 15
   until: "'True' in (_isvc_ready.stdout | default(''))"
 

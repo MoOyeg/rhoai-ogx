@@ -5,7 +5,7 @@
 - name: NFD — already installed and Succeeded?
   ansible.builtin.command: >-
     oc get csv -n openshift-nfd
-    -o jsonpath={.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}
+    -o jsonpath='{.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}'
   register: _nfd_phase0
   changed_when: false
   failed_when: false
@@ -62,7 +62,7 @@
 - name: NFD — wait for CSV to Succeed
   ansible.builtin.command: >-
     oc get csv -n openshift-nfd
-    -o jsonpath={.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}
+    -o jsonpath='{.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}'
   register: _nfd_phase
   changed_when: false
   failed_when: false
