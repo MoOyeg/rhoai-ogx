@@ -71,7 +71,7 @@
   register: _rhoai_phase
   changed_when: false
   failed_when: false
-  retries: 40
+  retries: 60
   delay: 15
   until: "'Succeeded' in (_rhoai_phase.stdout | default(''))"
   when: not (rhoai_installed | bool)
