@@ -1,0 +1,52 @@
+# Register the example MCP server as an OGX / Llama Stack toolgroup so its tools
+# appear in the Gen AI playground tool picker. Runs in-cluster (a Job) and posts
+# to the OGX endpoint. Idempotent: unregisters any prior copy of the toolgroup id
+# first (POST of an existing id would 409).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: register-mcp-toolgroup
+  namespace: {{ mcp_examples_namespace }}
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: register
+          image: {{ mcp_register_image }}
+          env:
+            - { name: OGX, value: "{{ ogx_endpoint_for_mcp }}" }
+            - { name: TOOLGROUP_ID, value: "{{ mcp_toolgroup_id }}" }
+            - { name: MCP_URI, value: "{{ mcp_server_url }}" }
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              pip install --quiet requests
+              python3 - <<'PY'
+              import os, requests, urllib3; urllib3.disable_warnings()
+              OGX=os.environ["OGX"].rstrip("/"); TG=os.environ["TOOLGROUP_ID"]; URI=os.environ["MCP_URI"]
+              s=requests.Session(); s.verify=False
+              # wait for the OGX API
+              for _ in range(30):
+                  try:
+                      if s.get(f"{OGX}/v1/toolgroups", timeout=15).ok: break
+                  except Exception as e: print("waiting for OGX...", str(e)[:80])
+                  import time; time.sleep(5)
+              # idempotent: drop any existing copy, then register
+              s.delete(f"{OGX}/v1/toolgroups/{TG}", timeout=30)
+              r=s.post(f"{OGX}/v1/toolgroups", timeout=60, json={
+                  "toolgroup_id": TG,
+                  "provider_id": "model-context-protocol",
+                  "mcp_endpoint": {"uri": URI},
+              })
+              print("REGISTER", r.status_code, r.text[:300])
+              # Best-effort: the toolgroups REST path varies across llama-stack /
+              # OGX versions (e.g. 404 on /v1/toolgroups). Don't fail the feature —
+              # the MCP catalog + server are the primary deliverables, and the
+              # toolgroup can also be declared in the OGX run.yaml tool_groups.
+              if r.status_code == 404:
+                  print("NOTE: /v1/toolgroups not found on this OGX build — declare the "
+                        "toolgroup in registered_resources.tool_groups instead.")
+              PY

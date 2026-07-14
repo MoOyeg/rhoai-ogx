@@ -1,0 +1,71 @@
+---
+# AI Playground example — one command that:
+#   1. scans the cluster for an available GPU (gpu_scan),
+#   2. enables model serving and auto-selects a model that FITS that GPU
+#      (model_serving: select_models auto-fit + KServe/vLLM on the largest GPU),
+#   3. deploys the OGX (Llama Stack) server wired to the served model, and
+#   4. turns on the Gen AI Playground in the OpenShift AI dashboard so the model
+#      is usable in the playground.
+#
+# Assumes the RHOAI operator + OGX (llamastackoperator) are already installed
+# (run `operators` / `features` or `install` first). Interactive by default;
+# non-interactive example:
+#   ./ansible-runner.sh ai-playground-example \
+#     -e selected_models=RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
+#     -e model_storage=modelcar
+- name: AI Playground — scan GPU, serve a fitting model, deploy the OGX server
+  hosts: target
+  gather_facts: false
+  vars:
+    ogx_deploy_distribution: true      # deploy the Llama Stack server + Route
+  roles:
+    - preflight
+    - gpu_scan
+    - model_serving
+
+- name: AI Playground — enable the Gen AI Playground
+  hosts: target
+  gather_facts: false
+  tasks:
+    - name: Playground — no GPU was found; nothing to wire
+      ansible.builtin.debug:
+        msg: >-
+          No allocatable GPU was found, so no model was served. Add a GPU (and run
+          ./ansible-runner.sh operators) then re-run ai-playground-example.
+      when: not (has_gpu | default(false) | bool)
+
+    - name: Playground — enable when a model was served
+      when: has_gpu | default(false) | bool
+      block:
+        - name: Playground — wait for the OdhDashboardConfig
+          ansible.builtin.command: >-
+            oc get odhdashboardconfig odh-dashboard-config -n {{ rhoai_applications_namespace }}
+          register: _odc
+          changed_when: false
+          failed_when: false
+          retries: 30
+          delay: 10
+          until: _odc.rc == 0
+
+        - name: Playground — set dashboardConfig.genAiStudio=true
+          when: _odc.rc == 0
+          kubernetes.core.k8s:
+            state: patched
+            definition:
+              apiVersion: opendatahub.io/v1alpha
+              kind: OdhDashboardConfig
+              metadata:
+                name: odh-dashboard-config
+                namespace: "{{ rhoai_applications_namespace }}"
+              spec:
+                dashboardConfig:
+                  genAiStudio: true
+
+        - name: AI Playground — ready
+          ansible.builtin.debug:
+            msg:
+              - "AI Playground ready — a fitting model is served on the GPU, the OGX Llama Stack server is deployed, and the Gen AI Playground is enabled."
+              - "GPU: {{ gpu_model | default('?') }} on {{ gpu_node | default('?') }}."
+              - "Model(s): {{ served_models | default([]) | map(attribute='served_name') | list | join(', ') | default('(see model-serving summary)', true) }}."
+              - "{{ ('OGX endpoint: ' + ogx_endpoint) if ogx_endpoint is defined else 'OGX endpoint: (see model-serving summary)' }}"
+              - "Open the OpenShift AI dashboard -> Gen AI playground to chat with the model."

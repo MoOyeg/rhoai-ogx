@@ -1,23 +1,38 @@
-# Minimal self-contained pipeline server (embedded MariaDB + embedded MinIO).
-# RHOAI 3.x uses apiVersion .../v1  (RHOAI 2.x used .../v1alpha1).
+# DataSciencePipelinesApplication (KFP v2). apiVersion is v1 on RHOAI 3.x.
+#
+# Use externalStorage (S3/Noobaa), NOT embedded MinIO: the RHOAI notebook webhook
+# nil-derefs objectStorage.externalStorage when you create an Elyra workbench in
+# the same project, so a MinIO-backed DSPA blocks the workbench.
+#
+# Noobaa TLS note: the KFP launcher can't verify Noobaa's service-CA-signed cert,
+# so use scheme:http + port 80 (Noobaa serves both), or externalStorage.secure:false.
+# The s3CredentialsSecret is an OBC-created secret (keys AWS_ACCESS_KEY_ID /
+# AWS_SECRET_ACCESS_KEY) — see s3-connection.yaml.
 apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
 kind: DataSciencePipelinesApplication
 metadata:
   name: dspa
-  namespace: my-ds-project
+  namespace: ai-examples
 spec:
   dspVersion: v2
   apiServer:
     enableSamplePipeline: false
   database:
     mariaDB:
-      deploy: true            # operator provisions an embedded MariaDB
+      deploy: true
       pipelineDBName: mlpipeline
       pvcSize: 10Gi
       username: mlpipeline
   objectStorage:
-    minio:
-      deploy: true            # operator provisions an embedded MinIO (dev/test only)
-      image: quay.io/opendatahub/minio:RELEASE.2019-08-14T20-37-41Z-license-compliance
-      bucket: mlpipeline
-      pvcSize: 10Gi
+    disableHealthCheck: true
+    externalStorage:
+      host: s3.openshift-storage.svc
+      port: "80"
+      scheme: http
+      secure: false
+      region: us-east-2
+      bucket: "<OBC bucket name, e.g. example-models-xxxx>"
+      s3CredentialsSecret:
+        secretName: example-s3-bucket        # the OBC-generated secret
+        accessKey: AWS_ACCESS_KEY_ID
+        secretKey: AWS_SECRET_ACCESS_KEY

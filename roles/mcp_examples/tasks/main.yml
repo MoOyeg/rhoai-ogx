@@ -1,0 +1,115 @@
+---
+# Deploy example MCP servers, enable the RHOAI MCP catalog, and register the
+# server with the OGX / Llama Stack so its tools appear in the Gen AI playground.
+
+- name: MCP — derive the MCP server endpoint URL
+  ansible.builtin.set_fact:
+    mcp_server_path: "{{ '/sse' if mcp_server_transport == 'sse' else '/mcp' }}"
+
+- name: MCP — server URL fact
+  ansible.builtin.set_fact:
+    mcp_server_url: "http://{{ mcp_server_name }}.{{ mcp_examples_namespace }}.svc.cluster.local:{{ mcp_server_port }}{{ mcp_server_path }}"
+
+- name: MCP — deploy the example MCP server (Namespace + Deployment + Service)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_server.yaml.j2') | from_yaml_all | list }}"
+
+- name: MCP — wait for the MCP server rollout
+  ansible.builtin.command: "oc rollout status deploy/{{ mcp_server_name }} -n {{ mcp_examples_namespace }} --timeout=180s"
+  register: _mcp_rollout
+  changed_when: false
+  failed_when: false
+  retries: 3
+  delay: 10
+  until: _mcp_rollout.rc == 0
+
+# --- MCP catalog (dashboard) — needs the modelregistry catalog backend --------
+- name: MCP — model-registry (catalog backend) namespace present?
+  ansible.builtin.command: "oc get ns {{ model_registry_namespace }}"
+  register: _mrns
+  changed_when: false
+  failed_when: false
+
+- name: MCP — populate the MCP catalog sources
+  when: _mrns.rc == 0
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_catalog_sources.yaml.j2') | from_yaml }}"
+
+- name: MCP — model registry backend absent
+  ansible.builtin.debug:
+    msg: >-
+      Skipping the dashboard MCP catalog — {{ model_registry_namespace }} not found.
+      Enable the model_registry feature (modelregistry: Managed) first.
+  when: _mrns.rc != 0
+
+- name: MCP — enable the MCP catalog dashboard flag
+  when: _mrns.rc == 0
+  block:
+    - name: MCP — wait for the OdhDashboardConfig
+      ansible.builtin.command: "oc get odhdashboardconfig odh-dashboard-config -n {{ rhoai_applications_namespace }}"
+      register: _odc
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 10
+      until: _odc.rc == 0
+
+    - name: MCP — set dashboardConfig.mcpCatalog=true
+      when: _odc.rc == 0
+      kubernetes.core.k8s:
+        state: patched
+        definition:
+          apiVersion: opendatahub.io/v1alpha
+          kind: OdhDashboardConfig
+          metadata:
+            name: odh-dashboard-config
+            namespace: "{{ rhoai_applications_namespace }}"
+          spec:
+            dashboardConfig:
+              mcpCatalog: true
+
+# --- OGX / Llama Stack toolgroup registration (optional) ----------------------
+- name: MCP — find the OGX route (for toolgroup registration)
+  ansible.builtin.command: "oc get route rhoai-ogx -n {{ ogx_namespace }} -o jsonpath=https://{.spec.host}"
+  register: _ogx_route
+  changed_when: false
+  failed_when: false
+
+- name: MCP — register the MCP server as an OGX toolgroup
+  when:
+    - register_mcp_with_ogx | bool
+    - (_ogx_route.stdout | default('') | trim) is match('^https://.+')
+  block:
+    - name: MCP — OGX endpoint fact
+      ansible.builtin.set_fact:
+        ogx_endpoint_for_mcp: "{{ _ogx_route.stdout | trim }}"
+
+    - name: MCP — clear any prior registration job
+      kubernetes.core.k8s:
+        state: absent
+        api_version: batch/v1
+        kind: Job
+        name: register-mcp-toolgroup
+        namespace: "{{ mcp_examples_namespace }}"
+        wait: true
+
+    - name: MCP — launch the toolgroup registration job
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'register_mcp_toolgroup.yaml.j2') | from_yaml }}"
+
+    - name: MCP — wait for the registration job
+      ansible.builtin.command: "oc wait --for=condition=complete job/register-mcp-toolgroup -n {{ mcp_examples_namespace }} --timeout=180s"
+      register: _reg
+      changed_when: false
+      failed_when: false
+
+- name: MCP — summary
+  ansible.builtin.debug:
+    msg:
+      - "Example MCP server '{{ mcp_server_name }}' deployed at {{ mcp_server_url }} (rollout {{ 'ready' if (_mcp_rollout.rc | default(1)) == 0 else 'starting' }})."
+      - "Dashboard MCP catalog: {{ 'populated + mcpCatalog enabled' if _mrns.rc == 0 else 'skipped (no model-registry backend)' }}."
+      - "OGX toolgroup: {{ ('registered as ' + mcp_toolgroup_id + ' — ' + ('ok' if (_reg.rc | default(1)) == 0 else 'see job logs')) if (register_mcp_with_ogx | bool and (_ogx_route.stdout | default('') | trim) is match('^https://.+')) else 'skipped (no OGX server, or disabled)' }}."
+      - "View: OpenShift AI dashboard -> MCP servers (catalog), and the Gen AI playground tool picker."

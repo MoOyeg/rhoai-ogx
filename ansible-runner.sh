@@ -134,6 +134,12 @@ Commands:
     ogx             Serve a model and deploy an externally-available OGX / Llama Stack
                     server (LlamaStackDistribution + Route). Needs the RHOAI
                     operator present (run 'operators'/'features' or 'install' first).
+    ai-playground-example
+                    Find an available GPU, enable model serving, auto-select a model
+                    that fits the GPU, serve it + deploy OGX, and enable the Gen AI
+                    Playground so the model is usable in the dashboard playground.
+    mcp-examples    Deploy example MCP servers + enable the OpenShift AI MCP catalog
+                    (mcpCatalog) and register them as OGX/Llama Stack toolgroups.
     validate        Pre-flight + post-install verification summary
     destroy         Remove serving, DataScienceCluster, OGX (use with --destroy to confirm)
     run <playbook>  Run an arbitrary playbook in the repo
@@ -169,6 +175,10 @@ case "${1:-}" in
     gpu-scan)   build_image; shift; run_ansible "gpu-scan.yml" "$@" ;;
     models)     build_image; shift; dispatch "models.yml" "destroy.yml" "$@" ;;
     ogx)        build_image; shift; run_ansible "models.yml" -e ogx_deploy_distribution=true "$@" ;;
+    ai-playground-example)
+                build_image; shift; run_ansible "ai-playground.yml" "$@" ;;
+    mcp-examples)
+                build_image; shift; run_ansible "mcp-examples.yml" "$@" ;;
     validate)   build_image; shift; run_ansible "validate.yml" "$@" ;;
     destroy)
         build_image; shift

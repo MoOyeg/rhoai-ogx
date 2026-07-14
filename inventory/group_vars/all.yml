@@ -163,6 +163,22 @@ ogx_namespace: "ogx"
 # store. OFF by default to keep startup lean; enable for the RAG example.
 ogx_enable_rag: false
 
+# --- MCP examples (mcp-examples command) -------------------------------------
+# Deploy a reference MCP server + enable it for the OpenShift AI MCP catalog and
+# the OGX Llama Stack. The dashboard MCP catalog needs the model_registry backend
+# (modelregistry: Managed); the OGX toolgroup registration is skipped if no OGX
+# server is deployed.
+mcp_examples_namespace: "ai-examples"   # reuse the shared examples project
+mcp_server_name: "mcp-everything"
+mcp_server_image: "docker.io/mcp/everything:latest"
+mcp_server_transport: "sse"          # sse (-> /sse) or streamableHttp (-> /mcp)
+mcp_server_port: 3001
+mcp_server_memory_limit: "1Gi"       # the "everything" reference server OOMs at 256Mi
+mcp_catalog_configmap_name: "mcp-examples-catalog-sources"
+mcp_toolgroup_id: "mcp::everything"
+mcp_register_image: "registry.access.redhat.com/ubi9/python-311"
+register_mcp_with_ogx: true
+
 # The server runs the Red Hat OGX image (odh-llama-stack-core, auto-discovered
 # from the operator's RELATED_IMAGE_RH_DISTRIBUTION) with a lean userConfig
 # (SQLite storage; see roles/model_serving/templates/ogx_run_config.yaml.j2) so

@@ -1,0 +1,59 @@
+# Populates the RHOAI MCP catalog with example MCP servers. The model-catalog
+# service reads ConfigMaps labeled `component: model-catalog` that carry a
+# `sources.yaml` key. `mcp_catalogs[]` is an index; each entry's
+# properties.yamlCatalogPath names a sibling key holding the server list.
+#
+# We write a SEPARATE, dedicated ConfigMap (not the operator-owned
+# `mcp-catalog-sources`, whose `mcp_catalogs: []` body the model-registry
+# operator may reconcile back) so the examples persist.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ mcp_catalog_configmap_name }}
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app: model-catalog
+    component: model-catalog
+data:
+  sources.yaml: |
+    mcp_catalogs:
+      - name: "Example MCP Servers"
+        id: example_mcp_servers
+        type: yaml
+        enabled: true
+        properties:
+          yamlCatalogPath: example-mcp-servers.yaml
+        labels:
+          - Example
+  example-mcp-servers.yaml: |
+    source: Example MCP Servers
+    mcp_servers:
+      - name: {{ mcp_server_name }}
+        provider: modelcontextprotocol
+        description: >-
+          MCP reference server exercising every protocol feature (tools, resources,
+          prompts, sampling). Deployed in-cluster over {{ mcp_server_transport }}.
+        version: "2.0.0"
+        license: MIT
+        licenseLink: https://opensource.org/licenses/MIT
+        repositoryUrl: https://github.com/modelcontextprotocol/servers
+        deploymentMode: remote
+        transports:
+          - {{ 'sse' if mcp_server_transport == 'sse' else 'http' }}
+        endpoints:
+          {{ 'sse' if mcp_server_transport == 'sse' else 'http' }}: "{{ mcp_server_url }}"
+        tags:
+          - example
+          - reference
+        tools:
+          - name: echo
+            description: Echoes back the provided message.
+            accessType: read_only
+            parameters:
+              - { name: message, type: string, required: true, description: Message to echo }
+          - name: add
+            description: Adds two numbers.
+            accessType: read_only
+            parameters:
+              - { name: a, type: number, required: true, description: First addend }
+              - { name: b, type: number, required: true, description: Second addend }

@@ -1,0 +1,67 @@
+# Reference MCP "everything" server (modelcontextprotocol) — exercises every MCP
+# feature (tools, resources, prompts). Deployed to speak SSE in-cluster so the
+# OGX / Llama Stack `remote::model-context-protocol` provider can register it as
+# a toolgroup. Endpoint: http://{{ mcp_server_name }}.{{ mcp_examples_namespace }}.svc.cluster.local:{{ mcp_server_port }}{{ mcp_server_path }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ mcp_examples_namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ mcp_server_name }}
+  namespace: {{ mcp_examples_namespace }}
+  labels:
+    app: {{ mcp_server_name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ mcp_server_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ mcp_server_name }}
+    spec:
+      containers:
+        - name: everything
+          image: {{ mcp_server_image }}
+          # The HTTP transports are SEPARATE compiled entrypoints (dist/sse.js
+          # serves /sse+/message on $PORT). dist/index.js is stdio-only, so
+          # `node dist/index.js sse` binds no port. Run the transport's own file.
+          command: ["node", "dist/{{ mcp_server_transport }}.js"]
+          env:
+            - { name: PORT, value: "{{ mcp_server_port }}" }
+          ports:
+            - { name: mcp, containerPort: {{ mcp_server_port }}, protocol: TCP }
+          # Readiness only (no liveness) — the reference server binds its HTTP
+          # port lazily on first connect in some transports; a liveness probe
+          # SIGKILLs (exit 137) it before it's usable.
+          readinessProbe:
+            tcpSocket: { port: {{ mcp_server_port }} }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1", memory: {{ mcp_server_memory_limit }} }
+          # OpenShift restricted-v2 compliant (UID range applied automatically).
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ mcp_server_name }}
+  namespace: {{ mcp_examples_namespace }}
+  labels:
+    app: {{ mcp_server_name }}
+spec:
+  selector:
+    app: {{ mcp_server_name }}
+  ports:
+    - { name: mcp, port: {{ mcp_server_port }}, targetPort: {{ mcp_server_port }}, protocol: TCP }

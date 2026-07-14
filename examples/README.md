@@ -2,45 +2,53 @@
 
 Concrete, live-validated examples for the features this project enables. All were
 verified on an AWS RHOAI 3.4 cluster (cluster1). Apply them into a data-science
-project namespace (one with the `opendatahub.io/dashboard: "true"` label).
+project namespace (one with the `opendatahub.io/dashboard: "true"` label) — the
+`ai-examples` project is the shared home for the RAG + pipeline examples.
 
 | Example | File | What it shows |
 |---|---|---|
-| **Pipeline server** | [`pipeline-server-dspa.yaml`](pipeline-server-dspa.yaml) | A `DataSciencePipelinesApplication` (KFP v2, embedded MariaDB + MinIO). apiVersion is **v1** on RHOAI 3.x. |
-| **Kubeflow pipeline** | [`kubeflow-hello-pipeline.yaml`](kubeflow-hello-pipeline.yaml) | A compiled KFP v2 "hello-add" pipeline IR. Import via the dashboard (Data Science Pipelines → Import), or upload to `POST /apis/v2beta1/pipelines/upload` on the **`ds-pipeline-<dspa>` Route** with a bearer token (the internal API is behind a NetworkPolicy). |
-| **Elyra** | [`elyra-hello.pipeline`](elyra-hello.pipeline), [`elyra-hello.py`](elyra-hello.py) | A minimal 1-node Elyra generic pipeline + its script. See the workbench note below. |
+| **Pipeline server** | [`pipeline-server-dspa.yaml`](pipeline-server-dspa.yaml) | A `DataSciencePipelinesApplication` (KFP v2, apiVersion **v1** on RHOAI 3.x). Use **`externalStorage`** (S3/Noobaa), not embedded MinIO — the notebook webhook nil-derefs `objectStorage.externalStorage` when creating an Elyra workbench in the same project. |
+| **Kubeflow pipeline** | [`kubeflow-iris-pipeline.yaml`](kubeflow-iris-pipeline.yaml), [`.py`](kubeflow-iris-pipeline.py) | A realistic 4-stage KFP v2 pipeline (load → preprocess → train RandomForest → evaluate) with Dataset/Model/Metrics artifacts. **Ran to Succeeded** on the DSPA. Import via the dashboard, or upload to `POST /apis/v2beta1/pipelines/upload` on the `ds-pipeline-<dspa>` **Route** with a bearer token (the internal API is behind a NetworkPolicy). |
+| **Elyra** | [`elyra-hello.pipeline`](elyra-hello.pipeline), [`elyra-hello.py`](elyra-hello.py) | A minimal Elyra generic pipeline + script, opened from a workbench (see below). |
 | **S3 connection** | [`s3-connection.yaml`](s3-connection.yaml) | Noobaa `ObjectBucketClaim` + an `aws-connection-*` data connection (scheme'd endpoint). |
 | **LLM evaluation** | [`llmeval-sample.yaml`](llmeval-sample.yaml) | A TrustyAI `LMEvalJob` (arc_easy on a tiny HF model; + a served-vLLM variant). Enable via `disableLMEval: false`. |
 | **OGX RAG** | [`ogx-rag-docling.py`](ogx-rag-docling.py) | Docling ingestion → sentence-transformers embeddings → inline FAISS → RAG query via the Responses `file_search` tool. |
 
-## Feature toggles (project)
-
-Enable via the `features` flow — e.g.:
+## Commands
 
 ```bash
 ./ansible-runner.sh features -e 'rhoai_enabled_features=dashboard,workbenches,pipelines,model_serving,trustyai'
-./ansible-runner.sh ogx -e ogx_enable_rag=true      # OGX server with RAG providers (docling client-side)
+./ansible-runner.sh ogx -e ogx_enable_rag=true      # OGX server + RAG providers (docling client-side)
+./ansible-runner.sh ai-playground-example           # find a GPU, serve a fitting model, wire the Gen AI playground
+./ansible-runner.sh mcp-examples                     # deploy example MCP servers + enable the MCP catalog
 ```
 
 `pipelines`, `trustyai`, `user_workload_monitoring`, `model_catalog`, `grafana`
 are features in the catalog; `ogx_enable_rag` adds the embedding + FAISS providers
-to the OGX server (Docling itself runs client-side — the RH OGX image doesn't
-bundle the `docling` package).
+to the OGX server.
 
-## Elyra workbench note
+## Elyra workbench
 
-Creating the Elyra workbench headlessly via a `Notebook` CR currently trips a
-panic in the RHOAI notebook admission webhook on this build. Create the workbench
-from the **dashboard** instead (Workbenches → Create, image = "Standard Data
-Science"), which auto-wires the Elyra runtime config to the pipeline server when
-a DSPA already exists in the project. Then open the Pipeline Editor, drop in
-`elyra-hello.py`, and Run against the "Data Science Pipeline" runtime.
+Headless `Notebook` creation panics the RHOAI notebook webhook **only when the
+project's DSPA uses embedded MinIO** (nil `objectStorage.externalStorage`). With a
+DSPA backed by **externalStorage** (Noobaa), the workbench is created cleanly and
+the webhook auto-creates the Elyra runtime config secret (`ds-pipeline-config`)
+wiring Elyra to the pipeline server. Open the workbench from the dashboard
+(Workbenches → Open), then the Pipeline Editor → drop in `elyra-hello.py` → Run
+against the "Data Science Pipeline" runtime.
 
 ## Gotchas confirmed live
 
-- **Model ids are provider-prefixed** on the OGX server (`sentence-transformers/all-MiniLM-L6-v2`,
+- **DSPA + Noobaa TLS:** the KFP launcher can't verify Noobaa's service-CA-signed
+  S3 cert (`x509: unknown authority`). Use `scheme: http` + port 80 (Noobaa serves
+  both), or the `secure: false` externalStorage field.
+- **Model ids are provider-prefixed** on OGX (`sentence-transformers/all-MiniLM-L6-v2`,
   `vllm-inference/<model>`) — use them exactly as `/v1/models` reports.
-- **NetworkPolicies** guard the DSPA API and the OGX service — reach them via
-  their external Routes from arbitrary pods.
+- **NetworkPolicies** guard the DSPA API and the OGX service — reach them via their
+  external Routes from arbitrary pods.
 - **S3 endpoints** in a data connection need the `https://` scheme (KServe's boto3
   storage-initializer rejects a bare `host:port`).
+- **MCP `everything` server:** run the transport's own entrypoint (`node dist/sse.js`),
+  not `node dist/index.js sse` (index.js is stdio-only). Give it ~1Gi and no
+  liveness probe. The OGX toolgroup REST path (`/v1/toolgroups`) 404s on some OGX
+  builds — declare the toolgroup in the run.yaml `tool_groups` instead.

@@ -1,0 +1,16 @@
+---
+# mcp-examples — deploy example MCP (Model Context Protocol) servers and enable
+# them for the OpenShift AI MCP catalog + the OGX / Llama Stack (so their tools
+# appear in the Gen AI playground tool picker).
+#
+#   ./ansible-runner.sh mcp-examples
+#
+# Enables the dashboard `mcpCatalog` flag + populates the MCP catalog sources
+# (needs the model_registry feature for the catalog backend), deploys a reference
+# MCP server, and registers it as an OGX toolgroup (if an OGX server is present).
+- name: MCP examples — servers + catalog + OGX toolgroup
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - mcp_examples
