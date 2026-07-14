@@ -29,13 +29,22 @@ to the OGX server.
 
 ## Elyra workbench
 
-Headless `Notebook` creation panics the RHOAI notebook webhook **only when the
-project's DSPA uses embedded MinIO** (nil `objectStorage.externalStorage`). With a
-DSPA backed by **externalStorage** (Noobaa), the workbench is created cleanly and
-the webhook auto-creates the Elyra runtime config secret (`ds-pipeline-config`)
-wiring Elyra to the pipeline server. Open the workbench from the dashboard
-(Workbenches → Open), then the Pipeline Editor → drop in `elyra-hello.py` → Run
-against the "Data Science Pipeline" runtime.
+**Create the workbench from the dashboard, not headlessly.** Two headless gaps on
+RHOAI 3.4:
+1. The notebook webhook panics unless the project's DSPA uses **externalStorage**
+   (nil-deref on `objectStorage.externalStorage`) — so a MinIO-backed DSPA blocks
+   it. Use the externalStorage DSPA above.
+2. Even then, a CR-created `Notebook` runs (Jupyter/Elyra serve on the pod, pipelines
+   submit + run) but **browser access through the `data-science-gateway` returns
+   500** — the gateway integration the dashboard sets up (per-user oauth/authz on
+   the notebook HTTPRoute) isn't wired by a bare CR.
+
+So: from the **`rh-ai` gateway** dashboard (`https://rh-ai.<apps-domain>/`, the old
+`rhods-dashboard-*` route just 301s here) → project → Workbenches → Create
+(image "Standard Data Science"). With a DSPA already in the project, RHOAI
+auto-wires the Elyra runtime (`ds-pipeline-config`). Then Pipeline Editor → drop
+in `elyra-hello.py` → Run against the "Data Science Pipeline" runtime, and view
+runs in Data Science Pipelines → Runs.
 
 ## Gotchas confirmed live
 
