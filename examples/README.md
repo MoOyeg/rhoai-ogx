@@ -9,7 +9,7 @@ project namespace (one with the `opendatahub.io/dashboard: "true"` label) — th
 |---|---|---|
 | **Pipeline server** | [`pipeline-server-dspa.yaml`](pipeline-server-dspa.yaml) | A `DataSciencePipelinesApplication` (KFP v2, apiVersion **v1** on RHOAI 3.x). Use **`externalStorage`** (S3/Noobaa), not embedded MinIO — the notebook webhook nil-derefs `objectStorage.externalStorage` when creating an Elyra workbench in the same project. |
 | **Kubeflow pipeline** | [`kubeflow-iris-pipeline.yaml`](kubeflow-iris-pipeline.yaml), [`.py`](kubeflow-iris-pipeline.py) | A realistic 4-stage KFP v2 pipeline (load → preprocess → train RandomForest → evaluate) with Dataset/Model/Metrics artifacts. **Ran to Succeeded** on the DSPA. Import via the dashboard, or upload to `POST /apis/v2beta1/pipelines/upload` on the `ds-pipeline-<dspa>` **Route** with a bearer token (the internal API is behind a NetworkPolicy). |
-| **Elyra** | [`elyra-hello.pipeline`](elyra-hello.pipeline), [`elyra-hello.py`](elyra-hello.py) | A minimal Elyra generic pipeline + script, opened from a workbench (see below). |
+| **Elyra** | [`elyra-workbench.yaml`](elyra-workbench.yaml), [`elyra-hello.pipeline`](elyra-hello.pipeline), [`elyra-hello.py`](elyra-hello.py) | A working Elyra workbench (Notebook CR) + a minimal generic pipeline + script. Opens at the gateway (HTTP 200 verified). |
 | **S3 connection** | [`s3-connection.yaml`](s3-connection.yaml) | Noobaa `ObjectBucketClaim` + an `aws-connection-*` data connection (scheme'd endpoint). |
 | **LLM evaluation** | [`llmeval-sample.yaml`](llmeval-sample.yaml) | A TrustyAI `LMEvalJob` (arc_easy on a tiny HF model; + a served-vLLM variant). Enable via `disableLMEval: false`. |
 | **OGX RAG** | [`ogx-rag-docling.py`](ogx-rag-docling.py) | Docling ingestion → sentence-transformers embeddings → inline FAISS → RAG query via the Responses `file_search` tool. |
@@ -27,24 +27,26 @@ project namespace (one with the `opendatahub.io/dashboard: "true"` label) — th
 are features in the catalog; `ogx_enable_rag` adds the embedding + FAISS providers
 to the OGX server.
 
-## Elyra workbench
+## Elyra workbench (works headlessly — with the right annotation)
 
-**Create the workbench from the dashboard, not headlessly.** Two headless gaps on
-RHOAI 3.4:
-1. The notebook webhook panics unless the project's DSPA uses **externalStorage**
-   (nil-deref on `objectStorage.externalStorage`) — so a MinIO-backed DSPA blocks
-   it. Use the externalStorage DSPA above.
-2. Even then, a CR-created `Notebook` runs (Jupyter/Elyra serve on the pod, pipelines
-   submit + run) but **browser access through the `data-science-gateway` returns
-   500** — the gateway integration the dashboard sets up (per-user oauth/authz on
-   the notebook HTTPRoute) isn't wired by a bare CR.
+A CR-created workbench opens fine on RHOAI 3.4 **if** you set two things right:
 
-So: from the **`rh-ai` gateway** dashboard (`https://rh-ai.<apps-domain>/`, the old
-`rhods-dashboard-*` route just 301s here) → project → Workbenches → Create
-(image "Standard Data Science"). With a DSPA already in the project, RHOAI
-auto-wires the Elyra runtime (`ds-pipeline-config`). Then Pipeline Editor → drop
-in `elyra-hello.py` → Run against the "Data Science Pipeline" runtime, and view
-runs in Data Science Pipelines → Runs.
+1. **DSPA must use `externalStorage`** (not embedded MinIO) — the notebook webhook
+   nil-derefs `objectStorage.externalStorage` otherwise (panic).
+2. **Annotation `notebooks.opendatahub.io/inject-auth: "true"`** (not the older
+   `inject-oauth`). On the RHOAI 3.4 `data-science-gateway` model this injects the
+   `kube-rbac-proxy` sidecar (:8443) and makes the odh-notebook controller point
+   the notebook's HTTPRoute at that proxy service. **Without it** the controller
+   creates a route to :8888 while the Service is :80, so the gateway returns
+   `500 cluster_not_found` — that was the "URL can't be opened" symptom.
+
+With both, `elyra-workbench.yaml` above is verified to return **HTTP 200** through
+the gateway. Access (after OpenShift login):
+`https://rh-ai.<apps-domain>/notebook/<ns>/elyra-workbench/` — the old
+`rhods-dashboard-*` route just 301s to the gateway. Because a DSPA already exists
+in the project, the webhook auto-wires the Elyra runtime (`ds-pipeline-config`);
+open the Pipeline Editor → drop in `elyra-hello.py` → Run against the
+"Data Science Pipeline" runtime, and view runs in Data Science Pipelines → Runs.
 
 ## Gotchas confirmed live
 

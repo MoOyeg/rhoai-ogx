@@ -1,0 +1,61 @@
+# Elyra workbench (RHOAI 3.4). The key to a WORKING, openable workbench created
+# outside the dashboard is the annotation `notebooks.opendatahub.io/inject-auth`
+# (NOT the older `inject-oauth`): on RHOAI 3.4's data-science-gateway model it
+# injects the `kube-rbac-proxy` sidecar (:8443) and makes the odh-notebook
+# controller point the notebook HTTPRoute at that proxy service. Without it, the
+# controller creates a route to :8888 but the Service is :80 -> the gateway
+# returns 500 (cluster_not_found).
+#
+# Prereqs: a DSPA with externalStorage in the same project (embedded MinIO panics
+# the notebook webhook). Access after applying: log in at the gateway, then
+#   https://rh-ai.<apps-domain>/notebook/<ns>/elyra-workbench/
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: elyra-workbench
+  namespace: ai-examples
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: elyra-workbench
+  namespace: ai-examples
+  labels: { opendatahub.io/dashboard: "true" }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+---
+apiVersion: kubeflow.org/v1
+kind: Notebook
+metadata:
+  name: elyra-workbench
+  namespace: ai-examples
+  labels: { app: elyra-workbench, opendatahub.io/dashboard: "true" }
+  annotations:
+    notebooks.opendatahub.io/inject-auth: "true"        # <-- the gateway kube-rbac-proxy sidecar
+    opendatahub.io/image-display-name: "Standard Data Science"
+    openshift.io/display-name: "elyra-workbench"
+spec:
+  template:
+    spec:
+      serviceAccountName: elyra-workbench
+      containers:
+        - name: elyra-workbench
+          # pick the tag from: oc get imagestream s2i-generic-data-science-notebook -n redhat-ods-applications
+          image: image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/s2i-generic-data-science-notebook:2024.2
+          workingDir: /opt/app-root/src
+          ports: [{ containerPort: 8888, name: notebook-port, protocol: TCP }]
+          resources:
+            requests: { cpu: "1", memory: 4Gi }
+            limits:   { cpu: "2", memory: 6Gi }
+          env:
+            - { name: JUPYTER_IMAGE, value: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/s2i-generic-data-science-notebook:2024.2" }
+            - name: NOTEBOOK_ARGS
+              value: |-
+                --ServerApp.port=8888
+                --ServerApp.token=''
+                --ServerApp.password=''
+                --ServerApp.base_url=/notebook/ai-examples/elyra-workbench
+          volumeMounts: [{ name: elyra-workbench, mountPath: /opt/app-root/src }]
+      volumes:
+        - { name: elyra-workbench, persistentVolumeClaim: { claimName: elyra-workbench } }
