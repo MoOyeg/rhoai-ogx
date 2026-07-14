@@ -1,0 +1,118 @@
+---
+# Deploy Grafana (community operator) with the AI model-serving dashboards
+# (vLLM + OVMS) wired to OpenShift user-workload monitoring via the thanos-querier.
+# Requires UWM — the `grafana` feature forces user_workload_monitoring on
+# (rhoai_features_requiring_uwm), so the dashboards actually have data.
+#
+# Dashboards live in roles/datasciencecluster/files/ (grafana_dashboards). To use
+# the AI267 "with-cpu" variants, drop those files in and update grafana_dashboards.
+
+- name: Grafana — namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ grafana_namespace }}"
+
+- name: Grafana — OperatorGroup (own-namespace)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: grafana-operator-group
+        namespace: "{{ grafana_namespace }}"
+      spec:
+        targetNamespaces: ["{{ grafana_namespace }}"]
+
+- name: Grafana — operator Subscription
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: grafana-operator
+        namespace: "{{ grafana_namespace }}"
+      spec:
+        channel: "{{ grafana_operator_channel }}"
+        name: grafana-operator
+        source: "{{ grafana_operator_source }}"
+        sourceNamespace: openshift-marketplace
+        installPlanApproval: Automatic
+
+- name: Grafana — wait for the operator CRDs
+  ansible.builtin.command: "oc get crd {{ item }}"
+  register: _gf_crd
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 10
+  until: _gf_crd.rc == 0
+  loop:
+    - grafanas.grafana.integreatly.org
+    - grafanadashboards.grafana.integreatly.org
+    - grafanadatasources.grafana.integreatly.org
+
+- name: Grafana — instance + oauth-proxy + RBAC
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'grafana_instance.yaml.j2') | from_yaml_all | list }}"
+
+- name: Grafana — wait for the Grafana deployment to roll out
+  ansible.builtin.command: >-
+    oc rollout status deploy/grafana-deployment -n {{ grafana_namespace }} --timeout=240s
+  register: _gf_rollout
+  changed_when: false
+  failed_when: false
+  retries: 3
+  delay: 10
+  until: _gf_rollout.rc == 0
+
+# Apply the datasource + dashboards AFTER the instance is up so the operator
+# matches them to the ready instance on first reconcile (avoids the transient
+# "instance not ready, excluded from matching" race).
+- name: Grafana — UWM datasource
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'grafana_datasource.yaml.j2') | from_yaml }}"
+
+- name: Grafana — apply the AI model-serving dashboards
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ grafana_namespace }}"
+    definition: "{{ lookup('file', item) | from_yaml }}"
+  loop: "{{ grafana_dashboards }}"
+  loop_control:
+    label: "{{ item }}"
+
+# Confirm the datasource + dashboards actually bound to the instance
+# (status.NoMatchingInstances cleared) before finishing.
+- name: Grafana — wait for dashboards + datasource to bind to the instance
+  ansible.builtin.command: >-
+    oc get grafanadashboards.grafana.integreatly.org,grafanadatasources.grafana.integreatly.org
+    -n {{ grafana_namespace }} -o jsonpath={.items[*].status.NoMatchingInstances}
+  register: _gf_bind
+  changed_when: false
+  failed_when: false
+  retries: 18
+  delay: 10
+  until: "'true' not in (_gf_bind.stdout | default('true'))"
+
+- name: Grafana — read the route
+  ansible.builtin.command: "oc get route grafana-route -n {{ grafana_namespace }} -o jsonpath=https://{.spec.host}"
+  register: _gf_route
+  changed_when: false
+  failed_when: false
+
+- name: Grafana — deployed
+  ansible.builtin.debug:
+    msg:
+      - "Grafana deployed in '{{ grafana_namespace }}' with the AI model-serving dashboards."
+      - "Dashboards: {{ grafana_dashboards | join(', ') }} (folder: RHOAI Single Model Serving Dashboards)."
+      - "Datasource: thanos-querier (user-workload monitoring) — needs UWM enabled + vLLM/OVMS traffic for data."
+      - "URL: {{ _gf_route.stdout | default('(route pending)') | trim }}  (log in with your OpenShift account)."
+      - "Rollout: {{ 'ready' if (_gf_rollout.rc | default(1)) == 0 else 'still starting — check deploy/grafana-deployment' }}."

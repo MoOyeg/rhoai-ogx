@@ -226,10 +226,16 @@
 
 # --- User-workload monitoring for AI -----------------------------------------
 # Enable OpenShift UWM when the user_workload_monitoring feature is selected
-# (auto-forced on by TrustyAI). Shared with the model-serving metrics step.
+# (auto-forced on by TrustyAI / Grafana). Shared with the model-serving metrics step.
 - name: User-workload monitoring — enable
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/enable_uwm.yml"
   when: "'user_workload_monitoring' in effective_features"
+
+# --- Grafana AI model-serving dashboards -------------------------------------
+# Deploy Grafana + vLLM/OVMS dashboards on UWM when the grafana feature is on.
+- name: Grafana — deploy AI dashboards
+  ansible.builtin.include_tasks: grafana.yml
+  when: "'grafana' in effective_features"
 
 # --- Default model registry instance -----------------------------------------
 # When the model_registry feature is on, create a ready-to-use registry instance

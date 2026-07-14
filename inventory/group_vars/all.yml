@@ -107,6 +107,14 @@ rhoai_feature_catalog:
     components: []
     default: false
     description: "OpenShift user-workload monitoring for AI (Prometheus for model/TrustyAI metrics)"
+  grafana:
+    # No DSC component — deploys the Grafana operator + instance + AI model-serving
+    # dashboards (vLLM + OVMS) wired to UWM's thanos-querier (roles/datasciencecluster/
+    # tasks/grafana.yml). Needs user-workload monitoring (auto-forced via
+    # rhoai_features_requiring_uwm) so the dashboards have data.
+    components: []
+    default: false
+    description: "Grafana dashboards for AI model serving (vLLM + OVMS, on user-workload monitoring)"
   multimodel_serving:
     components: [modelmeshserving]
     default: false
@@ -120,10 +128,23 @@ rhoai_feature_catalog:
 # Selecting any of these auto-forces the `model_serving` feature on.
 rhoai_features_requiring_kserve: [ogx, nim, multimodel_serving]
 
-# TrustyAI (bias/drift/explainability) reads metrics from OpenShift user-workload
-# monitoring, so selecting any of these auto-forces the `user_workload_monitoring`
-# feature on (enabled via tasks/enable_uwm.yml).
-rhoai_features_requiring_uwm: [trustyai, model_monitoring]
+# TrustyAI (bias/drift/explainability) and the Grafana AI dashboards read metrics
+# from OpenShift user-workload monitoring, so selecting any of these auto-forces
+# the `user_workload_monitoring` feature on (enabled via tasks/enable_uwm.yml).
+rhoai_features_requiring_uwm: [trustyai, model_monitoring, grafana]
+
+# --- Grafana (AI model-serving dashboards) -----------------------------------
+# The `grafana` feature deploys the community Grafana operator + a Grafana instance
+# (OpenShift oauth-proxy) with a thanos-querier datasource and the vLLM + OVMS
+# dashboards. Swap in the AI267 "with-cpu" dashboards by placing them in
+# roles/datasciencecluster/files/ and updating grafana_dashboards.
+grafana_namespace: "grafana"
+grafana_operator_channel: "v5"
+grafana_operator_source: "community-operators"
+grafana_session_secret: "rhoai-ogx-grafana-proxy"   # oauth-proxy cookie secret
+grafana_dashboards:
+  - grafana-vllm-dashboard.yaml
+  - grafana-ovms-dashboard.yaml
 
 # When `ogx` is enabled, also flip the dashboard Gen AI Playground flag
 # (OdhDashboardConfig.spec.dashboardConfig.genAiStudio: true).

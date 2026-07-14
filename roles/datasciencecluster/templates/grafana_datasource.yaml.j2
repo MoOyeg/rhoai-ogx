@@ -1,0 +1,34 @@
+# Grafana datasource -> UWM thanos-querier. Applied AFTER the Grafana instance is
+# rolled out so it matches the (now-ready) instance on first reconcile instead of
+# racing it ("instance not ready, excluded from matching"). Short resyncPeriod so
+# it self-heals quickly if the match still races. The bearer token is injected
+# from the grafana-sa service-account-token secret via valuesFrom.
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDatasource
+metadata:
+  name: prometheus-grafanadatasource
+  namespace: {{ grafana_namespace }}
+spec:
+  resyncPeriod: 1m
+  datasource:
+    name: Prometheus
+    type: prometheus
+    access: proxy
+    editable: true
+    isDefault: true
+    url: 'https://thanos-querier.openshift-monitoring.svc.cluster.local:9091'
+    jsonData:
+      httpHeaderName1: 'Authorization'
+      timeInterval: 5s
+      tlsSkipVerify: true
+    secureJsonData:
+      httpHeaderValue1: 'Bearer ${token}'
+  valuesFrom:
+    - targetPath: "secureJsonData.httpHeaderValue1"
+      valueFrom:
+        secretKeyRef:
+          name: grafana-auth-secret
+          key: token
+  instanceSelector:
+    matchLabels:
+      dashboards: "grafana"

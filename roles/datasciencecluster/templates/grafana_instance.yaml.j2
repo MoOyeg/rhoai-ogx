@@ -1,0 +1,167 @@
+# Grafana instance + supporting resources for AI model-serving dashboards, wired
+# to OpenShift user-workload monitoring via the thanos-querier. Faithfully mirrors
+# rh-aiservices-bu/rhoai-uwm (oauth-proxy sidecar + cluster-monitoring-view SA +
+# thanos datasource). Namespaced to {{ grafana_namespace }}; two objects are
+# cluster-scoped (grafana-proxy ClusterRole, cluster-monitoring-view CRB).
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-proxy
+  namespace: {{ grafana_namespace }}
+type: Opaque
+data:
+  session_secret: {{ grafana_session_secret | b64encode }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ocp-injected-certs
+  namespace: {{ grafana_namespace }}
+  labels:
+    config.openshift.io/inject-trusted-cabundle: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: grafana-proxy
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: grafana-proxy
+  namespace: {{ grafana_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: grafana-proxy
+subjects:
+  - kind: ServiceAccount
+    name: grafana-sa
+    namespace: {{ grafana_namespace }}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: Grafana
+metadata:
+  name: grafana
+  namespace: {{ grafana_namespace }}
+  labels:
+    dashboards: "grafana"
+spec:
+  serviceAccount:
+    metadata:
+      annotations:
+        serviceaccounts.openshift.io/oauth-redirectreference.primary: '{"kind":"OAuthRedirectReference","apiVersion":"v1","reference":{"kind":"Route","name":"grafana-route"}}'
+  route:
+    spec:
+      port:
+        targetPort: https
+      tls:
+        termination: reencrypt
+      to:
+        kind: Service
+        name: grafana-service
+        weight: 100
+      wildcardPolicy: None
+  deployment:
+    spec:
+      template:
+        spec:
+          volumes:
+            - name: grafana-tls
+              secret:
+                secretName: grafana-tls
+            - name: grafana-proxy
+              secret:
+                secretName: grafana-proxy
+            - name: ocp-injected-certs
+              configMap:
+                name: ocp-injected-certs
+          containers:
+            - name: grafana-proxy
+              image: quay.io/openshift/origin-oauth-proxy
+              args:
+                - "-provider=openshift"
+                - "-pass-basic-auth=false"
+                - "-https-address=:9091"
+                - "-http-address="
+                - "-email-domain=*"
+                - "-upstream=http://localhost:3000"
+                - '-openshift-sar={"resource": "namespaces", "verb": "get"}'
+                - '-openshift-delegate-urls={"/": {"resource": "namespaces", "verb": "get"}}'
+                - "-tls-cert=/etc/tls/private/tls.crt"
+                - "-tls-key=/etc/tls/private/tls.key"
+                - "-client-secret-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
+                - "-cookie-secret-file=/etc/proxy/secrets/session_secret"
+                - "-openshift-service-account=grafana-sa"
+                - "-openshift-ca=/etc/pki/tls/cert.pem"
+                - "-openshift-ca=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                - "-openshift-ca=/etc/proxy/certs/ca-bundle.crt"
+                - "-skip-auth-regex=^/metrics"
+              ports:
+                - containerPort: 9091
+                  name: https
+              resources: {}
+              volumeMounts:
+                - mountPath: /etc/tls/private
+                  name: grafana-tls
+                - mountPath: /etc/proxy/secrets
+                  name: grafana-proxy
+                - mountPath: /etc/proxy/certs
+                  name: ocp-injected-certs
+  service:
+    metadata:
+      annotations:
+        service.beta.openshift.io/serving-cert-secret-name: grafana-tls
+    spec:
+      ports:
+        - name: https
+          port: 9091
+          protocol: TCP
+          targetPort: https
+  client:
+    preferIngress: false
+  config:
+    log:
+      mode: "console"
+    auth.anonymous:
+      enabled: "True"
+    auth:
+      disable_login_form: "False"
+      disable_signout_menu: "True"
+    auth.basic:
+      enabled: "True"
+    auth.proxy:
+      enabled: "True"
+      enable_login_token: "True"
+      header_property: "username"
+      header_name: "X-Forwarded-User"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-auth-secret
+  namespace: {{ grafana_namespace }}
+  annotations:
+    kubernetes.io/service-account.name: grafana-sa
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-monitoring-view-{{ grafana_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-monitoring-view
+subjects:
+  - kind: ServiceAccount
+    name: grafana-sa
+    namespace: {{ grafana_namespace }}
