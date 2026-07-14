@@ -85,6 +85,10 @@
         loop_var: model
         label: "{{ model.served_name }}"
 
+    - name: Model serving — enable metrics observability (user-workload monitoring)
+      ansible.builtin.include_tasks: enable_metrics.yml
+      when: model_serving_enable_metrics | bool
+
     - name: Model serving — optionally wire the OGX distribution
       ansible.builtin.include_tasks: ogx_distribution.yml
       when: ogx_deploy_distribution | bool
@@ -95,6 +99,7 @@
           ================= Model serving summary =================
           Largest GPU:  {{ gpu_model }} on {{ gpu_node }} ({{ (gpu_mem_mib | int / 1024) | round(1) }} GiB x{{ gpu_count }})
           Storage:      {{ storage_backend }}
+          Metrics:      {{ 'user-workload monitoring (Observe > Metrics)' if (model_serving_enable_metrics | bool) else 'disabled' }}
           {% for m in served_models | default([]) %}
           - {{ m.served_name }}
               source:   {{ m.storage_uri }}

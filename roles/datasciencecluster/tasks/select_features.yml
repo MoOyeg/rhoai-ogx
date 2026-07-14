@@ -62,6 +62,11 @@
     effective_features: "{{ (effective_features + ['model_serving']) | unique }}"
   when: (effective_features | intersect(rhoai_features_requiring_kserve)) | length > 0
 
+- name: Features — force user_workload_monitoring when a UWM-dependent feature is selected
+  ansible.builtin.set_fact:
+    effective_features: "{{ (effective_features + ['user_workload_monitoring']) | unique }}"
+  when: (effective_features | intersect(rhoai_features_requiring_uwm | default([]))) | length > 0
+
 - name: Features — final selection
   ansible.builtin.debug:
     msg: "Enabling features: {{ effective_features | sort | join(', ') }}"

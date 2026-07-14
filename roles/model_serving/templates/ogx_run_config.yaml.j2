@@ -1,0 +1,73 @@
+# User config (run.yaml) for the OGX / Llama Stack server. The ConfigMap KEY must
+# be `config.yaml` — the operator mounts it at /etc/llama-stack/config.yaml.
+#
+# This is a lean, fast-starting subset of the Red Hat distribution's providers:
+# vLLM inference + the inline agentic/RAG providers (responses, vector_io, files,
+# tool_runtime) with SQLite storage. It deliberately omits the heavyweight
+# trustyai / ragas / garak eval+safety providers, whose startup exceeds the
+# operator's ~45s startupProbe window (and which also require extra services).
+# `${env.*}` are llama-stack env substitutions (resolved by the server), not Jinja.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ogx-run-config
+  namespace: {{ ogx_namespace }}
+data:
+  config.yaml: |
+    version: 2
+    image_name: rhoai-ogx
+    apis:
+      - inference
+      - responses
+      - vector_io
+      - tool_runtime
+      - files
+    providers:
+      inference:
+        - provider_id: vllm-inference
+          provider_type: remote::vllm
+          config:
+            base_url: ${env.VLLM_URL}
+            max_tokens: ${env.VLLM_MAX_TOKENS:=8192}
+            api_token: ${env.VLLM_API_TOKEN:=fake}
+            tls_verify: ${env.VLLM_TLS_VERIFY:=false}
+      vector_io:
+        - provider_id: faiss
+          provider_type: inline::faiss
+          config:
+            persistence: { backend: kv_default, namespace: vector_io::faiss }
+      files:
+        - provider_id: meta-reference-files
+          provider_type: inline::localfs
+          config:
+            storage_dir: /tmp/ogx/files
+            metadata_store: { backend: sql_default, table_name: files_metadata }
+      tool_runtime:
+        - provider_id: model-context-protocol
+          provider_type: remote::model-context-protocol
+          config: {}
+        - provider_id: file-search
+          provider_type: inline::file-search
+          config: {}
+      responses:
+        - provider_id: meta-reference
+          provider_type: inline::builtin
+          config:
+            persistence:
+              agent_state: { backend: kv_default, namespace: agents::meta_reference }
+              responses: { backend: sql_default, table_name: agents_responses }
+    storage:
+      backends:
+        kv_default: { type: kv_sqlite, db_path: /tmp/ogx-kv.db }
+        sql_default: { type: sql_sqlite, db_path: /tmp/ogx-sql.db }
+      stores:
+        metadata: { backend: kv_default, namespace: registry }
+        inference: { backend: sql_default, table_name: inference_store }
+        conversations: { backend: sql_default, table_name: conversations }
+        prompts: { backend: kv_default, namespace: prompts }
+    registered_resources:
+      tool_groups:
+        - toolgroup_id: builtin::rag
+          provider_id: file-search
+    server:
+      port: 8321

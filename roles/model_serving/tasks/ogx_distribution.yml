@@ -1,17 +1,49 @@
 ---
-# Optionally deploy a standalone OGX / Llama Stack distribution wired to the first
-# served model, exposed over an edge-TLS Route. Only runs when the OGX
-# (llamastackoperator) LlamaStackDistribution CRD is present on the cluster.
+# Deploy a standalone OGX / Llama Stack SERVER wired to the served model and
+# expose it on an external edge-TLS Route. We hand it a lean userConfig (SQLite
+# storage; see ogx_run_config.yaml.j2) so it starts within the operator's
+# startupProbe window with no external database, and add a NetworkPolicy so the
+# OpenShift router can reach the server (the operator's own policy otherwise
+# blocks it -> 503).
 
+# --- Ensure the OGX operator / CRD is present (self-heal) --------------------
+# NOTE: use distinct register names + a boolean fact. A skipped task that shares
+# a `register:` name clobbers the var with a skip-result (no .rc), so we never
+# reuse `_lsd_crd` across a conditionally-skipped block.
 - name: OGX — is the LlamaStackDistribution CRD present?
   ansible.builtin.command: oc get crd llamastackdistributions.llamastack.io
-  register: _lsd_crd
+  register: _lsd_crd0
   changed_when: false
   failed_when: false
 
-# Prefer a served model whose InferenceService is Ready; otherwise fall back to
-# the first served model (the LlamaStackDistribution can point at its predictor
-# URL and will connect once vLLM is up). Always resolves to a dict ({} if none).
+- name: OGX — CRD-present fact
+  ansible.builtin.set_fact:
+    ogx_crd_present: "{{ _lsd_crd0.rc == 0 }}"
+
+- name: OGX — enable the llamastackoperator component if the CRD is missing
+  when: not ogx_crd_present
+  block:
+    - name: OGX — patch DataScienceCluster to Manage llamastackoperator
+      ansible.builtin.command: >-
+        oc patch datasciencecluster default-dsc --type=merge
+        -p {{ '{"spec":{"components":{"llamastackoperator":{"managementState":"Managed"}}}}' | quote }}
+      changed_when: true
+      failed_when: false
+
+    - name: OGX — wait for the LlamaStackDistribution CRD
+      ansible.builtin.command: oc get crd llamastackdistributions.llamastack.io
+      register: _lsd_crd1
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: _lsd_crd1.rc == 0
+
+    - name: OGX — update CRD-present fact
+      ansible.builtin.set_fact:
+        ogx_crd_present: "{{ _lsd_crd1.rc == 0 }}"
+
+# --- Pick the served model to wire OGX to -----------------------------------
 - name: OGX — served models that are Ready
   ansible.builtin.set_fact:
     _ready_models: "{{ served_models | default([]) | selectattr('ready') | list }}"
@@ -22,23 +54,18 @@
       {{ (_ready_models | first) if (_ready_models | length > 0)
          else ((served_models | default([]) | first) if (served_models | default([]) | length > 0) else {}) }}
 
-- name: OGX — selection debug
-  ansible.builtin.debug:
-    msg: "served_models={{ served_models | default([]) | length }} ready={{ _ready_models | length }} first_model_type={{ first_model | type_debug }}"
-
 - name: OGX — skip (prereqs not met)
   ansible.builtin.debug:
     msg: >-
-      Skipping OGX LlamaStackDistribution — {{ 'no served model' if ((first_model | length) == 0)
-      else 'llamastackdistributions CRD not found (enable the ogx feature first)' }}.
-  when: _lsd_crd.rc != 0 or ((first_model | length) == 0)
+      Skipping OGX server — {{ 'no served model to wire it to' if ((first_model | length) == 0)
+      else 'llamastackdistributions CRD not available (run the ogx feature / operators first)' }}.
+  when: (not ogx_crd_present) or ((first_model | length) == 0)
 
-- name: OGX — deploy the LlamaStackDistribution
-  when: _lsd_crd.rc == 0 and ((first_model | length) > 0)
+- name: OGX — deploy the externally-available Llama Stack server
+  when: ogx_crd_present and ((first_model | length) > 0)
   block:
-    # The RHOAI-managed OGX operator only accepts its own distribution image
-    # (distribution.name templates like "remote-vllm" are rejected). Discover the
-    # RH distribution image the operator advertises; fall back to a name if absent.
+    # The RHOAI operator only accepts its own distribution image (upstream names
+    # like "remote-vllm" are rejected). Discover the RH image it advertises.
     - name: OGX — discover the operator's RH distribution image
       ansible.builtin.shell: |
         for ns in {{ rhoai_applications_namespace }} llama-stack-k8s-operator-system; do
@@ -65,21 +92,29 @@
           metadata:
             name: "{{ ogx_namespace }}"
 
-    - name: OGX — LlamaStackDistribution (remote-vllm -> served model)
+    - name: OGX — server run config (ConfigMap; key must be config.yaml)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'ogx_run_config.yaml.j2') | from_yaml }}"
+
+    - name: OGX — allow the OpenShift router to reach the server
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'ogx_networkpolicy.yaml.j2') | from_yaml }}"
+
+    - name: OGX — LlamaStackDistribution (RH image + userConfig -> vLLM)
       kubernetes.core.k8s:
         state: present
         definition: "{{ lookup('template', 'llamastackdistribution.yaml.j2') | from_yaml }}"
 
-    - name: OGX — wait until Ready
-      ansible.builtin.command: >-
-        oc get llamastackdistribution rhoai-ogx -n {{ ogx_namespace }}
-        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
-      register: _lsd_ready
+    - name: OGX — wait for the Llama Stack server rollout
+      ansible.builtin.command: "oc rollout status deploy/rhoai-ogx -n {{ ogx_namespace }} --timeout=300s"
+      register: _ogx_rollout
       changed_when: false
       failed_when: false
-      retries: 30
+      retries: 3
       delay: 10
-      until: "'True' in (_lsd_ready.stdout | default(''))"
+      until: _ogx_rollout.rc == 0
 
     - name: OGX — expose via edge-TLS Route
       kubernetes.core.k8s:
@@ -104,15 +139,45 @@
       ansible.builtin.command: "oc get route rhoai-ogx -n {{ ogx_namespace }} -o jsonpath={.spec.host}"
       register: _ogx_route
       changed_when: false
-      failed_when: false
 
-    - name: OGX — endpoint
+    - name: OGX — set endpoint facts
       ansible.builtin.set_fact:
-        ogx_endpoint: "{{ ('https://' + _ogx_route.stdout) if (_ogx_route.stdout | default('') | length > 0) else 'pending' }}"
+        ogx_endpoint: "https://{{ _ogx_route.stdout | trim }}"
+        ogx_model_id: "vllm-inference/{{ first_model.served_name }}"
+
+    - name: OGX — wait for the Route to serve the API (200 on /v1/models)
+      ansible.builtin.command: >-
+        curl -sk -o /dev/null -w '%{http_code}' {{ ogx_endpoint }}/v1/models
+      register: _ogx_probe
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 10
+      until: _ogx_probe.stdout | trim == '200'
+
+    - name: OGX — smoke-test chat via the external route
+      ansible.builtin.command: >-
+        curl -sk {{ ogx_endpoint }}/v1/chat/completions
+        -H "Content-Type: application/json"
+        -d {{ _ogx_body | to_json | quote }}
+      vars:
+        _ogx_body:
+          model: "{{ ogx_model_id }}"
+          messages:
+            - { role: user, content: "Reply with the single word OK." }
+          max_tokens: 10
+      register: _ogx_smoke
+      changed_when: false
+      failed_when: false
 
     - name: OGX — deployed
       ansible.builtin.debug:
         msg:
-          - "OGX / Llama Stack distribution 'rhoai-ogx' wired to {{ first_model.served_name }}"
-          - "External endpoint: {{ ogx_endpoint }}"
-          - "OpenAI-compatible:  {{ ogx_endpoint }}/v1/openai/v1/chat/completions"
+          - "OGX / Llama Stack server 'rhoai-ogx' is externally available."
+          - "Endpoint:        {{ ogx_endpoint }}"
+          - "Route probe:     HTTP {{ _ogx_probe.stdout | default('?') | trim }}"
+          - "Model id:        {{ ogx_model_id }}"
+          - "List models:     curl -k {{ ogx_endpoint }}/v1/models"
+          - "Chat (OpenAI):   curl -k {{ ogx_endpoint }}/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"{{ ogx_model_id }}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":50}'"
+          - "Providers:       curl -k {{ ogx_endpoint }}/v1/providers"
+          - "Smoke-test rc:   {{ _ogx_smoke.rc | default('?') }}"

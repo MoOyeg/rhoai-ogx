@@ -10,22 +10,18 @@ spec:
 {% if (ogx_distribution_image | default('')) | length > 0 %}
       image: "{{ ogx_distribution_image }}"
 {% else %}
-      name: "{{ ogx_distribution_name | default('remote-vllm') }}"
+      name: "{{ ogx_distribution_name | default('starter') }}"
 {% endif %}
+    # Lean, fast-starting config (SQLite) so the server binds within the
+    # operator's startupProbe window — see ogx_run_config.yaml.j2.
+    userConfig:
+      configMapName: ogx-run-config
     containerSpec:
       port: 8321
       env:
-        - name: INFERENCE_MODEL
-          value: "{{ first_model.served_name }}"
-        - name: VLLM_URL
-          value: "{{ first_model.endpoint }}"
-        - name: VLLM_API_TOKEN
-          value: "none"
-        - name: VLLM_TLS_VERIFY
-          value: "false"
-        - name: VLLM_MAX_TOKENS
-          value: "8192"
-{% if (ogx_storage_size | default('')) | length > 0 %}
-    storage:
-      size: {{ ogx_storage_size }}
-{% endif %}
+        # Inference: delegate to the KServe/vLLM model served on the GPU.
+        - { name: VLLM_URL, value: "{{ first_model.endpoint }}" }
+        - { name: INFERENCE_MODEL, value: "{{ first_model.served_name }}" }
+        - { name: VLLM_API_TOKEN, value: "fake" }
+        - { name: VLLM_TLS_VERIFY, value: "false" }
+        - { name: VLLM_MAX_TOKENS, value: "8192" }

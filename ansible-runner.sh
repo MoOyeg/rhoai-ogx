@@ -131,7 +131,9 @@ Commands:
     features        Choose & enable RHOAI "Develop" features (DataScienceCluster) + OGX
     gpu-scan        Scan the cluster for GPUs and report the largest one
     models          Auto-fit / choose a model, obtain it, and serve it (KServe + vLLM)
-    ogx             Activate OGX / Gen AI Playground only
+    ogx             Serve a model and deploy an externally-available OGX / Llama Stack
+                    server (LlamaStackDistribution + Route). Needs the RHOAI
+                    operator present (run 'operators'/'features' or 'install' first).
     validate        Pre-flight + post-install verification summary
     destroy         Remove serving, DataScienceCluster, OGX (use with --destroy to confirm)
     run <playbook>  Run an arbitrary playbook in the repo
@@ -166,7 +168,7 @@ case "${1:-}" in
     features)   build_image; shift; run_ansible "features.yml" "$@" ;;
     gpu-scan)   build_image; shift; run_ansible "gpu-scan.yml" "$@" ;;
     models)     build_image; shift; dispatch "models.yml" "destroy.yml" "$@" ;;
-    ogx)        build_image; shift; run_ansible "features.yml" -e 'rhoai_enabled_features=dashboard,model_serving,ogx' "$@" ;;
+    ogx)        build_image; shift; run_ansible "models.yml" -e ogx_deploy_distribution=true "$@" ;;
     validate)   build_image; shift; run_ansible "validate.yml" "$@" ;;
     destroy)
         build_image; shift

@@ -1,0 +1,69 @@
+# Illustrative: register a sample model ({{ sample_model_name }}) with versions
+# ({{ sample_model_versions | map(attribute='name') | join(', ') }}) into the
+# default registry, via its in-cluster REST API. Idempotent — reuses an existing
+# registered model / versions instead of duplicating. Runs in-cluster because the
+# registry REST service is not exposed outside the pod network.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: register-{{ sample_model_name }}
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/part-of: model-registry
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: register
+          image: {{ sample_model_register_image }}
+          env:
+            - { name: MR_BASE, value: "http://{{ default_model_registry_name }}.{{ model_registry_namespace }}.svc.cluster.local:8080" }
+            - { name: MODEL_NAME, value: "{{ sample_model_name }}" }
+            - { name: MODEL_DESC, value: "{{ sample_model_description }}" }
+            - { name: MODEL_OWNER, value: "{{ sample_model_owner }}" }
+            - { name: VERSIONS_JSON, value: '{{ sample_model_versions | to_json }}' }
+          command: ["python3", "-c"]
+          args:
+            - |
+              import json, os, time, urllib.request, urllib.error
+              BASE = os.environ["MR_BASE"] + "/api/model_registry/v1alpha3"
+              def req(method, path, body=None):
+                  data = json.dumps(body).encode() if body is not None else None
+                  r = urllib.request.Request(BASE + path, data=data, method=method,
+                                             headers={"Content-Type": "application/json"})
+                  try:
+                      with urllib.request.urlopen(r, timeout=30) as resp:
+                          return json.loads(resp.read() or "{}")
+                  except urllib.error.HTTPError as e:
+                      print(f"  HTTP {e.code} {method} {path}: {e.read().decode()[:400]}"); raise
+              # wait for the registry REST API to answer
+              for _ in range(60):
+                  try: req("GET", "/registered_models?pageSize=1"); break
+                  except Exception as ex: print("waiting for registry API...", str(ex)[:80]); time.sleep(5)
+              def get_or_create_rm(name, desc, owner):
+                  for m in req("GET", "/registered_models?pageSize=500").get("items", []):
+                      if m["name"] == name: print("RM exists:", name, m["id"]); return m["id"]
+                  m = req("POST", "/registered_models", {"name": name, "description": desc, "owner": owner})
+                  print("RM created:", name, m["id"]); return m["id"]
+              def get_or_create_ver(rm_id, v):
+                  for ex in req("GET", f"/registered_models/{rm_id}/versions?pageSize=500").get("items", []):
+                      if ex["name"] == v["name"]: print("  ver exists:", v["name"], ex["id"]); return
+                  mv = req("POST", f"/registered_models/{rm_id}/versions",
+                           {"name": v["name"], "description": v.get("description", ""),
+                            "author": os.environ["MODEL_OWNER"], "registeredModelId": str(rm_id)})
+                  print("  ver created:", v["name"], mv["id"])
+                  req("POST", f"/model_versions/{mv['id']}/artifacts",
+                      {"artifactType": "model-artifact", "name": v["name"] + "-artifact",
+                       "uri": v["uri"], "modelFormatName": v.get("format", "vLLM"),
+                       "modelFormatVersion": v.get("formatVersion", "1")})
+                  print("    artifact:", v["uri"])
+              rm = get_or_create_rm(os.environ["MODEL_NAME"], os.environ["MODEL_DESC"], os.environ["MODEL_OWNER"])
+              for v in json.loads(os.environ["VERSIONS_JSON"]):
+                  get_or_create_ver(rm, v)
+              print("DONE")

@@ -1,0 +1,91 @@
+# MySQL database backing the default model registry ({{ default_model_registry_name }}).
+# Adapted from the model-registry-operator mysql sample. The DB is created and
+# waited-Ready BEFORE the ModelRegistry CR so the schema migration never races a
+# still-initializing DB (which leaves a "dirty database" and crashloops the server).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ default_model_registry_name }}-db
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ default_model_registry_name }}-db
+    app.kubernetes.io/part-of: model-registry
+stringData:
+  database-name: "{{ model_registry_db_name }}"
+  database-user: "{{ model_registry_db_user }}"
+  database-password: "{{ _mr_db_password }}"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ default_model_registry_name }}-db
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ default_model_registry_name }}-db
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ model_registry_db_storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ default_model_registry_name }}-db
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ default_model_registry_name }}-db
+spec:
+  type: ClusterIP
+  selector:
+    name: {{ default_model_registry_name }}-db
+  ports:
+    - { name: mysql, port: 3306, targetPort: 3306, protocol: TCP, appProtocol: tcp }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ default_model_registry_name }}-db
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ default_model_registry_name }}-db
+spec:
+  replicas: 1
+  revisionHistoryLimit: 0
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      name: {{ default_model_registry_name }}-db
+  template:
+    metadata:
+      labels:
+        name: {{ default_model_registry_name }}-db
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: mysql
+          image: {{ model_registry_db_image }}
+          imagePullPolicy: IfNotPresent
+          args: ["--datadir", "/var/lib/mysql/datadir"]
+          ports:
+            - { containerPort: 3306, protocol: TCP }
+          env:
+            - { name: MYSQL_USER,          valueFrom: { secretKeyRef: { key: database-user,     name: {{ default_model_registry_name }}-db } } }
+            - { name: MYSQL_PASSWORD,      valueFrom: { secretKeyRef: { key: database-password, name: {{ default_model_registry_name }}-db } } }
+            - { name: MYSQL_ROOT_PASSWORD, valueFrom: { secretKeyRef: { key: database-password, name: {{ default_model_registry_name }}-db } } }
+            - { name: MYSQL_DATABASE,      valueFrom: { secretKeyRef: { key: database-name,     name: {{ default_model_registry_name }}-db } } }
+          livenessProbe:
+            exec: { command: ["/bin/bash","-c","mysqladmin -h 127.0.0.1 -u${MYSQL_USER} -p${MYSQL_ROOT_PASSWORD} ping"] }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec: { command: ["/bin/bash","-c","mysql -h 127.0.0.1 -D ${MYSQL_DATABASE} -u${MYSQL_USER} -p${MYSQL_ROOT_PASSWORD} -e 'SELECT 1'"] }
+            initialDelaySeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - { mountPath: /var/lib/mysql, name: data }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ default_model_registry_name }}-db

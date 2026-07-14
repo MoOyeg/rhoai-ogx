@@ -1,0 +1,26 @@
+---
+# Configure monitoring for the (single-model / KServe) model-serving platform.
+#
+# KServe relies on the underlying supported runtime (vLLM here) to expose
+# metrics and creates a `<isvc>-metrics` Service + ServiceMonitor per model
+# automatically. The only cluster-admin gate is enabling OpenShift user-workload
+# monitoring (UWM) so its Prometheus scrapes those ServiceMonitors — that shared
+# step lives in tasks/enable_uwm.yml (also used by the user_workload_monitoring
+# feature). Here we add the model-serving-specific reporting on top.
+
+- name: Metrics — enable user-workload monitoring (shared)
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/enable_uwm.yml"
+
+- name: Metrics — model ServiceMonitors present (KServe auto-created)
+  ansible.builtin.command: "oc get servicemonitor -n {{ serving_namespace }} -o name"
+  register: _sm
+  changed_when: false
+  failed_when: false
+
+- name: Metrics — configured
+  ansible.builtin.debug:
+    msg:
+      - "Model-serving metrics observability {{ 'already enabled' if _uwm_already else 'enabled' }} (user-workload monitoring on)."
+      - "Runtime metrics (e.g. vLLM) from supported runtimes are scraped by UWM Prometheus."
+      - "ServiceMonitors in {{ serving_namespace }}: {{ _sm.stdout_lines | default([]) | length }}"
+      - "View: OpenShift console -> Observe -> Metrics (e.g. query vllm:num_requests_running), or the RHOAI model dashboard."

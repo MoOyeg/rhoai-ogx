@@ -1,0 +1,132 @@
+---
+# Create a default model registry instance ({{ default_model_registry_name }})
+# backed by MySQL, once the modelregistry component is reconciled. Ordering is
+# deliberate: create the DB and wait until it is Ready BEFORE creating the
+# ModelRegistry CR, so the server's schema migration doesn't race a still-
+# initializing DB (which leaves a "Dirty database version N" and crashloops).
+
+- name: MR — wait for the ModelRegistry CRD (component reconciled)
+  ansible.builtin.command: oc get crd modelregistries.modelregistry.opendatahub.io
+  register: _mr_crd
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 10
+  until: _mr_crd.rc == 0
+
+- name: MR — create the default model registry
+  when: _mr_crd.rc == 0
+  block:
+    - name: MR — ensure the registries namespace exists
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ model_registry_namespace }}"
+
+    - name: MR — read existing DB secret (idempotent password)
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ default_model_registry_name }}-db"
+        namespace: "{{ model_registry_namespace }}"
+      register: _mr_secret
+
+    - name: MR — resolve DB password (reuse if present, else generate)
+      ansible.builtin.set_fact:
+        _mr_db_password: >-
+          {{ (_mr_secret.resources[0].data['database-password'] | b64decode)
+             if (_mr_secret.resources | length > 0
+                 and 'database-password' in (_mr_secret.resources[0].data | default({})))
+             else lookup('password', '/dev/null length=20 chars=ascii_letters,digits') }}
+
+    - name: MR — create the DB (Secret, PVC, Service, Deployment)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'model_registry_db.yaml.j2') | from_yaml_all | list }}"
+
+    - name: MR — wait for the DB to be Ready (before the registry migrates)
+      ansible.builtin.command: >-
+        oc rollout status deploy/{{ default_model_registry_name }}-db
+        -n {{ model_registry_namespace }} --timeout=180s
+      register: _mr_db
+      changed_when: false
+      failed_when: false
+      retries: 3
+      delay: 10
+      until: _mr_db.rc == 0
+
+    - name: MR — create the ModelRegistry CR
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'model_registry_cr.yaml.j2') | from_yaml }}"
+
+    - name: MR — wait until the registry is Available
+      kubernetes.core.k8s_info:
+        api_version: modelregistry.opendatahub.io/v1beta1
+        kind: ModelRegistry
+        name: "{{ default_model_registry_name }}"
+        namespace: "{{ model_registry_namespace }}"
+      register: _mr_avail
+      retries: 24
+      delay: 10
+      until: >-
+        (_mr_avail.resources | default([]) | length > 0) and
+        ((_mr_avail.resources[0].status.conditions | default([])
+          | selectattr('type', 'equalto', 'Available')
+          | map(attribute='status') | first | default('False')) == 'True')
+      failed_when: false
+
+    - name: MR — registry-available fact
+      ansible.builtin.set_fact:
+        _mr_is_available: >-
+          {{ (_mr_avail.resources | default([]) | length > 0) and
+             ((_mr_avail.resources[0].status.conditions | default([])
+               | selectattr('type', 'equalto', 'Available') | map(attribute='status')
+               | first | default('False')) == 'True') }}
+
+    - name: MR — status
+      ansible.builtin.debug:
+        msg: >-
+          Default model registry '{{ default_model_registry_name }}' —
+          {{ 'Available (Models -> Model registry settings in the dashboard)'
+             if (_mr_is_available | bool)
+             else 'still reconciling — check: oc get modelregistry ' + default_model_registry_name + ' -n ' + model_registry_namespace }}.
+
+    # Illustrative sample model (v1 + v2) so the registry isn't empty out of the box.
+    - name: MR — register a sample model
+      when:
+        - _mr_is_available | bool
+        - register_sample_model | bool
+      block:
+        - name: MR — clear any prior registration job
+          kubernetes.core.k8s:
+            state: absent
+            api_version: batch/v1
+            kind: Job
+            name: "register-{{ sample_model_name }}"
+            namespace: "{{ model_registry_namespace }}"
+            wait: true
+
+        - name: MR — launch the sample-model registration job
+          kubernetes.core.k8s:
+            state: present
+            definition: "{{ lookup('template', 'register_sample_model.yaml.j2') | from_yaml }}"
+
+        - name: MR — wait for the registration job to complete
+          ansible.builtin.command: >-
+            oc wait --for=condition=complete job/register-{{ sample_model_name }}
+            -n {{ model_registry_namespace }} --timeout=180s
+          register: _mr_reg
+          changed_when: false
+          failed_when: false
+
+        - name: MR — sample model registered
+          ansible.builtin.debug:
+            msg: >-
+              Sample model '{{ sample_model_name }}'
+              ({{ sample_model_versions | map(attribute='name') | join(', ') }})
+              {{ 'registered' if (_mr_reg.rc | default(1)) == 0
+                 else 'registration still running — oc logs job/register-' + sample_model_name + ' -n ' + model_registry_namespace }}.

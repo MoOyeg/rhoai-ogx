@@ -161,3 +161,81 @@
           OGX activated: llamastackoperator is Managed and the Gen AI Playground
           (genAiStudio) is enabled in the OpenShift AI dashboard.
       when: _odc.rc == 0
+
+# --- Model Catalog: dashboard flag -------------------------------------------
+# The Model Catalog is a dashboard-only feature (no DSC component). Enabling it
+# flips OdhDashboardConfig.spec.dashboardConfig.disableModelCatalog=false. We
+# only patch when this dashboard build's CRD actually exposes that flag (RHOAI
+# 3.x) — same version-safe approach used for DSC components.
+- name: Model Catalog — enable in the dashboard
+  when: "'model_catalog' in effective_features"
+  block:
+    - name: Model Catalog — read the OdhDashboardConfig CRD
+      kubernetes.core.k8s_info:
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: odhdashboardconfigs.opendatahub.io
+      register: _odc_crd
+
+    - name: Model Catalog — is the disableModelCatalog flag supported?
+      ansible.builtin.set_fact:
+        _mc_supported: >-
+          {{ (_odc_crd.resources | length > 0) and
+             ('disableModelCatalog' in
+              ((_odc_crd.resources[0].spec.versions | selectattr('storage', 'equalto', true) | first)
+               .schema.openAPIV3Schema.properties.spec.properties.dashboardConfig.properties.keys() | list)) }}
+
+    - name: Model Catalog — skip (flag not in this dashboard build)
+      ansible.builtin.debug:
+        msg: >-
+          Skipping Model Catalog — this OdhDashboardConfig CRD has no
+          'disableModelCatalog' flag (requires RHOAI 3.x).
+      when: not (_mc_supported | bool)
+
+    - name: Model Catalog — enable (disableModelCatalog=false)
+      when: _mc_supported | bool
+      block:
+        - name: Model Catalog — wait for the OdhDashboardConfig to appear
+          ansible.builtin.command: >-
+            oc get odhdashboardconfig odh-dashboard-config -n {{ rhoai_applications_namespace }}
+          register: _odc_mc
+          changed_when: false
+          failed_when: false
+          retries: 30
+          delay: 10
+          until: _odc_mc.rc == 0
+
+        - name: Model Catalog — set dashboardConfig.disableModelCatalog=false
+          kubernetes.core.k8s:
+            state: patched
+            definition:
+              apiVersion: opendatahub.io/v1alpha
+              kind: OdhDashboardConfig
+              metadata:
+                name: odh-dashboard-config
+                namespace: "{{ rhoai_applications_namespace }}"
+              spec:
+                dashboardConfig:
+                  disableModelCatalog: false
+          when: _odc_mc.rc == 0
+
+        - name: Model Catalog — enabled
+          ansible.builtin.debug:
+            msg: "Model Catalog enabled in the OpenShift AI dashboard (disableModelCatalog=false)."
+          when: _odc_mc.rc == 0
+
+# --- User-workload monitoring for AI -----------------------------------------
+# Enable OpenShift UWM when the user_workload_monitoring feature is selected
+# (auto-forced on by TrustyAI). Shared with the model-serving metrics step.
+- name: User-workload monitoring — enable
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/enable_uwm.yml"
+  when: "'user_workload_monitoring' in effective_features"
+
+# --- Default model registry instance -----------------------------------------
+# When the model_registry feature is on, create a ready-to-use registry instance
+# (+ its MySQL DB) so "Model registry settings" isn't empty out of the box.
+- name: Default model registry — create
+  ansible.builtin.include_tasks: default_model_registry.yml
+  when:
+    - "'model_registry' in effective_features"
+    - create_default_model_registry | bool

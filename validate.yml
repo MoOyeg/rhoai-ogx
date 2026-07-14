@@ -50,6 +50,22 @@
       changed_when: false
       failed_when: false
 
+    - name: Validate — OGX server route (externally-exposed Llama Stack endpoint)
+      ansible.builtin.command: >-
+        oc get route rhoai-ogx -n {{ ogx_namespace }}
+        -o jsonpath=https://{.spec.host}
+      register: _v_ogx_route
+      changed_when: false
+      failed_when: false
+
+    - name: Validate — OGX server /v1/models probe
+      ansible.builtin.command: >-
+        curl -sk -o /dev/null -w '%{http_code}' {{ _v_ogx_route.stdout | trim }}/v1/models
+      register: _v_ogx_probe
+      changed_when: false
+      failed_when: false
+      when: (_v_ogx_route.stdout | default('') | trim) is match('^https://.+')
+
     - name: Validate — GPU nodes
       ansible.builtin.command: >-
         oc get nodes
@@ -72,6 +88,31 @@
       changed_when: false
       failed_when: false
 
+    # Read structured (k8s_info), NOT `oc -o jsonpath={.data.config\.yaml}` — the
+    # command module's shlex split eats the backslash and returns empty.
+    - name: Validate — user-workload monitoring config (model-serving metrics)
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: ConfigMap
+        name: cluster-monitoring-config
+        namespace: openshift-monitoring
+      register: _v_uwm
+      failed_when: false
+
+    - name: Validate — parse enableUserWorkload
+      ansible.builtin.set_fact:
+        _v_uwm_on: >-
+          {{ ((_v_uwm.resources[0].data['config.yaml'] | from_yaml | default({}, true)).enableUserWorkload | default(false) | bool)
+             if (_v_uwm.resources | default([]) | length > 0
+                 and 'config.yaml' in (_v_uwm.resources[0].data | default({})))
+             else false }}
+
+    - name: Validate — model-serving ServiceMonitors (runtime metrics)
+      ansible.builtin.command: "oc get servicemonitor -n {{ serving_namespace }} -o name"
+      register: _v_sm
+      changed_when: false
+      failed_when: false
+
     - name: Validate — summary
       ansible.builtin.debug:
         msg: |-
@@ -81,8 +122,12 @@
           Managed components:   {{ _v_components.stdout | default('') | trim | default('(none)', true) }}
           OGX (llamastack):     {{ _v_ogx.stdout | default('') | trim | default('(not set)', true) }}
           Gen AI Playground:    {{ _v_genai.stdout | default('') | trim | default('(off)', true) }}
+          OGX server endpoint:  {{ _v_ogx_route.stdout | default('') | trim | default('(not deployed)', true) }}
+          OGX /v1/models probe: {{ ('HTTP ' + (_v_ogx_probe.stdout | trim)) if (_v_ogx_probe.stdout is defined and (_v_ogx_probe.stdout | trim | length) > 0) else '(skipped — no route)' }}
           GPU nodes:            {{ _v_gpu.stdout | default('') | trim | default('(none)', true) }}
           RHOAI dashboard:      {{ _v_route.stdout | default('') | trim | default('(not ready)', true) }}
+          Model metrics (UWM):  {{ 'enabled' if (_v_uwm_on | bool) else 'disabled (user-workload monitoring off)' }}
+          Serving ServiceMons:  {{ _v_sm.stdout_lines | default([]) | length }} in {{ serving_namespace }}
 
           InferenceServices:
           {{ _v_isvc.stdout | default('(none)') }}

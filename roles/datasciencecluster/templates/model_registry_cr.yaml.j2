@@ -1,0 +1,25 @@
+# Default model registry instance ({{ default_model_registry_name }}), wired to
+# the MySQL DB created by model_registry_db.yaml.j2. This is the user-facing
+# ModelRegistry (modelregistry.opendatahub.io) — distinct from the DSC's
+# components.platform.opendatahub.io ModelRegistry component singleton.
+apiVersion: modelregistry.opendatahub.io/v1beta1
+kind: ModelRegistry
+metadata:
+  name: {{ default_model_registry_name }}
+  namespace: {{ model_registry_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ default_model_registry_name }}
+spec:
+  grpc:
+    port: 9090
+  rest:
+    port: 8080
+    serviceRoute: disabled
+  mysql:
+    host: {{ default_model_registry_name }}-db
+    port: 3306
+    database: {{ model_registry_db_name }}
+    username: {{ model_registry_db_user }}
+    passwordSecret:
+      name: {{ default_model_registry_name }}-db
+      key: database-password

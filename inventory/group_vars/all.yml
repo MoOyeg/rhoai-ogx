@@ -62,6 +62,16 @@ rhoai_feature_catalog:
     components: [modelregistry]
     default: true
     description: "Model Registry"
+  model_catalog:
+    # The Model Catalog (AI hub -> Models -> Catalog) needs the `modelregistry`
+    # component — it ships the model-catalog backend (service + postgres +
+    # model-catalog-sources ConfigMap). Enabling this feature therefore both
+    # forces `modelregistry` Managed AND flips the dashboard flag
+    # `disableModelCatalog: false` (patched, version-safe, in the
+    # datasciencecluster role). The flag alone shows nothing without the backend.
+    components: [modelregistry]
+    default: true
+    description: "Model Catalog (AI hub) — browse curated models to deploy (needs modelregistry)"
   ogx:
     components: [llamastackoperator]
     default: true
@@ -82,6 +92,21 @@ rhoai_feature_catalog:
     components: [trustyai]
     default: false
     description: "Model monitoring / bias / explainability / guardrails (TrustyAI)"
+  trustyai:
+    # Same DSC component as model_monitoring — an explicitly-named alias. TrustyAI
+    # consumes metrics from user-workload monitoring, so selecting it auto-forces
+    # the `user_workload_monitoring` feature (see rhoai_features_requiring_uwm).
+    components: [trustyai]
+    default: false
+    description: "TrustyAI — bias / drift / explainability (needs user-workload monitoring)"
+  user_workload_monitoring:
+    # Dashboard/cluster-config feature (no DSC component) — enables OpenShift
+    # user-workload monitoring so in-cluster Prometheus scrapes AI workload
+    # metrics (KServe/vLLM ServiceMonitors, TrustyAI). Handled via the shared
+    # tasks/enable_uwm.yml in the datasciencecluster role.
+    components: []
+    default: false
+    description: "OpenShift user-workload monitoring for AI (Prometheus for model/TrustyAI metrics)"
   multimodel_serving:
     components: [modelmeshserving]
     default: false
@@ -95,25 +120,63 @@ rhoai_feature_catalog:
 # Selecting any of these auto-forces the `model_serving` feature on.
 rhoai_features_requiring_kserve: [ogx, nim, multimodel_serving]
 
+# TrustyAI (bias/drift/explainability) reads metrics from OpenShift user-workload
+# monitoring, so selecting any of these auto-forces the `user_workload_monitoring`
+# feature on (enabled via tasks/enable_uwm.yml).
+rhoai_features_requiring_uwm: [trustyai, model_monitoring]
+
 # When `ogx` is enabled, also flip the dashboard Gen AI Playground flag
 # (OdhDashboardConfig.spec.dashboardConfig.genAiStudio: true).
 ogx_enable_playground: true
-# OGX is "activated" by the operator + Gen AI Playground above — that is the
-# supported way to consume OGX in RHOAI 3.x (the dashboard provisions a
-# per-project Llama Stack for the playground).
-#
-# Optionally ALSO create a standalone LlamaStackDistribution wired to the first
-# served model, exposing an external OpenAI-compatible Llama Stack route. This is
-# an advanced add-on and is OFF by default because the Red Hat distribution image
-# (RELATED_IMAGE_RH_DISTRIBUTION, odh-llama-stack-core) requires a PostgreSQL
-# backend — enable it only when you have a Postgres-backed llama-stack config.
-ogx_deploy_distribution: false
+# Deploy a standalone OGX / Llama Stack SERVER (LlamaStackDistribution) wired to
+# the served model and exposed on an external edge-TLS Route — a real OpenAI-
+# compatible + agentic (Responses/eval/safety/tools) endpoint you can call from
+# outside the cluster. ON by default; the `ansible-runner.sh ogx` command drives
+# this flow. (The Gen AI Playground activated by the `ogx` feature is the in-
+# dashboard experience; this server is the externally-callable API.)
+ogx_deploy_distribution: true
 ogx_namespace: "ogx"
-# PVC size for the standalone OGX/Llama Stack distribution. Leave empty to run
-# without a PVC (works on clusters with no default StorageClass — the CRD does
-# not accept a storageClassName). Set e.g. "20Gi" only if a default StorageClass
-# exists and you want persistent agent/eval state.
-ogx_storage_size: ""
+
+# The server runs the Red Hat OGX image (odh-llama-stack-core, auto-discovered
+# from the operator's RELATED_IMAGE_RH_DISTRIBUTION) with a lean userConfig
+# (SQLite storage; see roles/model_serving/templates/ogx_run_config.yaml.j2) so
+# it starts fast and needs no external database. State is ephemeral (SQLite in
+# the pod). The image's stock config (Postgres + trustyai/ragas/garak eval stack)
+# is intentionally not used — it exceeds the operator's startupProbe window.
+
+# --- Default model registry --------------------------------------------------
+# When the `model_registry` feature is enabled, also create a ready-to-use
+# model registry INSTANCE (a modelregistry.opendatahub.io ModelRegistry + its
+# MySQL DB), so the dashboard's "Model registry settings" isn't empty. Handled
+# in the datasciencecluster role (DB is created + waited-Ready before the CR to
+# avoid a dirty-migration crashloop). Set create_default_model_registry=false to
+# skip, or change the name.
+create_default_model_registry: true
+default_model_registry_name: "example"
+model_registry_namespace: "rhoai-model-registries"   # = the component's registriesNamespace
+model_registry_db_name: "model_registry"
+model_registry_db_user: "modelregistryuser"
+model_registry_db_storage: "5Gi"
+# MySQL image for the registry DB (matches the model-registry-operator sample).
+model_registry_db_image: "container-registry.oracle.com/mysql/community-server:8.4"
+
+# Register an illustrative sample model (v1 + v2) into the default registry via
+# its in-cluster REST API, so "Model registry" isn't empty out of the box. The
+# registration is idempotent (reuses an existing model/versions). Set false to skip.
+register_sample_model: true
+sample_model_name: "sample-model"
+sample_model_description: "Sample model to illustrate the model registry (Llama 3.1 8B FP8 modelcar)."
+sample_model_owner: "rhoai-ogx"
+sample_model_register_image: "registry.access.redhat.com/ubi9/python-311"
+sample_model_versions:
+  - name: "v1"
+    description: "Initial release."
+    uri: "oci://registry.redhat.io/rhelai1/modelcar-llama-3-1-8b-instruct-fp8-dynamic:1.4"
+    format: "vLLM"
+  - name: "v2"
+    description: "Updated release with newer weights."
+    uri: "oci://registry.redhat.io/rhelai1/modelcar-llama-3-1-8b-instruct-fp8-dynamic:1.5"
+    format: "vLLM"
 
 # rhoai_enabled_features: leave UNDEFINED to prompt interactively. Set (comma list
 # or YAML list) via -e to run non-interactively, e.g.
@@ -132,6 +195,26 @@ pin_model_to_largest_gpu_node: true
 # Model serving
 # =============================================================================
 serving_namespace: "ai-serving"
+
+# --- Model-serving observability (metrics) ----------------------------------
+# Configure monitoring for the (single-model / KServe) model-serving platform,
+# per the RHOAI cluster-admin procedure "Configuring monitoring for the
+# model-serving platform". KServe does NOT emit its own metrics — it relies on
+# the supported runtime (e.g. vLLM) to expose them, and the KServe controller
+# auto-creates a per-model `<isvc>-metrics` Service + ServiceMonitor. The only
+# cluster-admin gate is enabling OpenShift user-workload monitoring (UWM) so its
+# Prometheus scrapes those ServiceMonitors; metrics then appear in
+# Observe > Metrics/Dashboards and the RHOAI model dashboard.
+#   docs.redhat.com .../managing_and_monitoring_models (3.4):
+#   #configuring-monitoring-for-the-model-serving-platform_cluster-admin
+# ON by default. The enable step MERGES enableUserWorkload:true into any existing
+# cluster-monitoring-config (never clobbers other settings, e.g. ACM/MCO), so it
+# is safe + idempotent. Set false (-e model_serving_enable_metrics=false) to skip.
+model_serving_enable_metrics: true
+# Retention applied ONLY when we create the user-workload-monitoring-config
+# ConfigMap (an existing one is left untouched to preserve site settings).
+# Shared by the model-serving metrics step and the user_workload_monitoring feature.
+uwm_prometheus_retention: "15d"
 
 # vLLM ServingRuntime images (RHOAI-provided). Swap cuda->rocm for AMD GPUs.
 vllm_cuda_image: "quay.io/modh/vllm:rhoai-2.20-cuda"

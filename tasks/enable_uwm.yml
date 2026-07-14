@@ -1,0 +1,95 @@
+---
+# Shared: enable OpenShift user-workload monitoring (UWM) — the cluster-admin
+# gate that lets in-cluster Prometheus scrape user-namespace ServiceMonitors
+# (KServe/vLLM runtime metrics, TrustyAI, etc.). Used by the model_serving
+# metrics step and by the `user_workload_monitoring` feature.
+#
+# We read cluster-monitoring-config as a structured object (via k8s_info — NOT
+# `oc ... -o jsonpath={.data.config\.yaml}`, whose backslash is eaten by the
+# command module's shlex split, yielding an empty read and a DESTRUCTIVE
+# overwrite), MERGE `enableUserWorkload: true`, and only write when it is off —
+# so we never clobber other settings (e.g. an ACM/MCO-managed config).
+# Exposes `_uwm_already` and `_uwm_ready` for callers.
+
+- name: UWM — read existing cluster-monitoring-config (if any)
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: cluster-monitoring-config
+    namespace: openshift-monitoring
+  register: _cmc
+
+- name: UWM — capture existing config.yaml text
+  ansible.builtin.set_fact:
+    _cmc_text: >-
+      {{ _cmc.resources[0].data['config.yaml']
+         if (_cmc.resources | length > 0
+             and 'config.yaml' in (_cmc.resources[0].data | default({})))
+         else '' }}
+
+- name: UWM — parse existing config to a dict (empty -> {})
+  ansible.builtin.set_fact:
+    _cmc_existing: >-
+      {{ (_cmc_text | from_yaml | default({}, true))
+         if (_cmc_text | trim | length > 0) else {} }}
+
+- name: UWM — already enabled?
+  ansible.builtin.set_fact:
+    _uwm_already: "{{ _cmc_existing.enableUserWorkload | default(false) | bool }}"
+
+# Only write when UWM is off — send the FULL merged config so the strategic
+# merge preserves every existing key. Skipped entirely when already enabled.
+- name: UWM — enable user-workload monitoring (cluster-monitoring-config)
+  when: not _uwm_already
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: cluster-monitoring-config
+        namespace: openshift-monitoring
+      data:
+        config.yaml: "{{ _cmc_existing | combine({'enableUserWorkload': true}) | to_nice_yaml }}"
+
+- name: UWM — does user-workload-monitoring-config already exist?
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: user-workload-monitoring-config
+    namespace: openshift-user-workload-monitoring
+  register: _uwmc
+
+# Only create it when absent — never overwrite a site-managed retention/storage config.
+- name: UWM — create user-workload-monitoring-config (retention) if absent
+  when: _uwmc.resources | default([]) | length == 0
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: user-workload-monitoring-config
+        namespace: openshift-user-workload-monitoring
+      data:
+        config.yaml: |
+          prometheus:
+            retention: {{ uwm_prometheus_retention }}
+
+- name: UWM — wait for the user-workload Prometheus to roll out
+  ansible.builtin.command: >-
+    oc rollout status statefulset/prometheus-user-workload
+    -n openshift-user-workload-monitoring --timeout=180s
+  register: _uwm_ready
+  changed_when: false
+  failed_when: false
+  retries: 6
+  delay: 10
+  until: _uwm_ready.rc == 0
+
+- name: UWM — status
+  ansible.builtin.debug:
+    msg: >-
+      User-workload monitoring {{ 'already enabled' if _uwm_already else 'enabled' }};
+      UWM Prometheus {{ 'ready' if (_uwm_ready.rc | default(1)) == 0
+                        else 'still starting (check openshift-user-workload-monitoring)' }}.
