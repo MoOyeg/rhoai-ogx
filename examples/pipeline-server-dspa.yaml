@@ -1,0 +1,23 @@
+# Minimal self-contained pipeline server (embedded MariaDB + embedded MinIO).
+# RHOAI 3.x uses apiVersion .../v1  (RHOAI 2.x used .../v1alpha1).
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
+kind: DataSciencePipelinesApplication
+metadata:
+  name: dspa
+  namespace: my-ds-project
+spec:
+  dspVersion: v2
+  apiServer:
+    enableSamplePipeline: false
+  database:
+    mariaDB:
+      deploy: true            # operator provisions an embedded MariaDB
+      pipelineDBName: mlpipeline
+      pvcSize: 10Gi
+      username: mlpipeline
+  objectStorage:
+    minio:
+      deploy: true            # operator provisions an embedded MinIO (dev/test only)
+      image: quay.io/opendatahub/minio:RELEASE.2019-08-14T20-37-41Z-license-compliance
+      bucket: mlpipeline
+      pvcSize: 10Gi

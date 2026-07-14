@@ -157,6 +157,11 @@ ogx_enable_playground: true
 # dashboard experience; this server is the externally-callable API.)
 ogx_deploy_distribution: true
 ogx_namespace: "ogx"
+# Enable RAG in the OGX server: adds the Docling file-processor (document
+# ingestion) + an in-process sentence-transformers embedding model
+# (all-MiniLM-L6-v2) alongside inline FAISS, and registers a default vector
+# store. OFF by default to keep startup lean; enable for the RAG example.
+ogx_enable_rag: false
 
 # The server runs the Red Hat OGX image (odh-llama-stack-core, auto-discovered
 # from the operator's RELATED_IMAGE_RH_DISTRIBUTION) with a lean userConfig

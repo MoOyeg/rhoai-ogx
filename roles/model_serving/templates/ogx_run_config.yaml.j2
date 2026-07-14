@@ -31,6 +31,13 @@ data:
             max_tokens: ${env.VLLM_MAX_TOKENS:=8192}
             api_token: ${env.VLLM_API_TOKEN:=fake}
             tls_verify: ${env.VLLM_TLS_VERIFY:=false}
+{% if ogx_enable_rag | default(false) %}
+        # In-process embedding model for RAG (all-MiniLM-L6-v2, 384-dim). No GPU.
+        - provider_id: sentence-transformers
+          provider_type: inline::sentence-transformers
+          config:
+            trust_remote_code: true
+{% endif %}
       vector_io:
         - provider_id: faiss
           provider_type: inline::faiss
@@ -66,8 +73,22 @@ data:
         conversations: { backend: sql_default, table_name: conversations }
         prompts: { backend: kv_default, namespace: prompts }
     registered_resources:
+{% if ogx_enable_rag | default(false) %}
+      models:
+        - metadata: { embedding_dimension: 384 }
+          model_id: all-MiniLM-L6-v2
+          provider_id: sentence-transformers
+          model_type: embedding
+{% endif %}
       tool_groups:
         - toolgroup_id: builtin::rag
           provider_id: file-search
+{% if ogx_enable_rag | default(false) %}
+    vector_stores:
+      default_provider_id: faiss
+      default_embedding_model:
+        provider_id: sentence-transformers
+        model_id: all-MiniLM-L6-v2
+{% endif %}
     server:
       port: 8321

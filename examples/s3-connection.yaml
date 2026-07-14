@@ -1,0 +1,42 @@
+# Example S3 data connection backed by Noobaa (MCG). Creates a bucket via an
+# ObjectBucketClaim, then wires an `aws-connection-*` data connection secret
+# (the RHOAI dashboard "S3 connection" shape) from the OBC-generated creds.
+#
+# The OBC creates a same-named ConfigMap (BUCKET_NAME/BUCKET_HOST) + Secret
+# (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY). After the OBC is Bound, populate
+# the data connection from them, e.g.:
+#   BUCKET=$(oc get cm example-s3-bucket -n <ns> -o jsonpath='{.data.BUCKET_NAME}')
+#   AK=$(oc get secret example-s3-bucket -n <ns> -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)
+#   SK=$(oc get secret example-s3-bucket -n <ns> -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)
+#
+# NOTE: AWS_S3_ENDPOINT MUST include the scheme (https://). KServe's Python
+# storage-initializer feeds it straight to boto3, which rejects a bare host:port.
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: example-s3-bucket
+spec:
+  generateBucketName: example-models
+  storageClassName: openshift-storage.noobaa.io
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aws-connection-example-s3
+  labels:
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/managed: "true"
+  annotations:
+    opendatahub.io/connection-type: s3
+    openshift.io/display-name: "Example S3 (Noobaa)"
+    serving.kserve.io/s3-endpoint: "s3.openshift-storage.svc:443"   # annotation form is bare host:port
+    serving.kserve.io/s3-usehttps: "1"
+    serving.kserve.io/s3-verifyssl: "0"
+    serving.kserve.io/s3-region: "us-east-2"
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: "<from OBC secret>"
+  AWS_SECRET_ACCESS_KEY: "<from OBC secret>"
+  AWS_S3_ENDPOINT: "https://s3.openshift-storage.svc:443"           # data-connection form NEEDS the scheme
+  AWS_S3_BUCKET: "<from OBC configmap BUCKET_NAME>"
+  AWS_DEFAULT_REGION: "us-east-2"

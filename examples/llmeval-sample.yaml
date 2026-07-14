@@ -1,0 +1,45 @@
+# Sample TrustyAI LMEvalJob (the "LLMEvalHub" / Model evaluation feature).
+# Prereqs: `trustyai` DSC component Managed, and the dashboard flag
+# disableLMEval=false. The operator ConfigMap trustyai-service-operator-config
+# (in redhat-ods-applications) must allow online + code exec for tasks that
+# download datasets from Hugging Face:
+#   oc patch cm trustyai-service-operator-config -n redhat-ods-applications --type=merge \
+#     -p '{"data":{"lmes-allow-online":"true","lmes-allow-code-execution":"true"}}'
+#
+# Variant A (below): self-contained — a tiny HF model on arc_easy (limit 10),
+# no served model needed, finishes in minutes. Results land in .status.results:
+#   oc get lmevaljob evaljob-arceasy-sample -n <ns> -o jsonpath='{.status.results}' | jq .results
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: LMEvalJob
+metadata:
+  name: evaljob-arceasy-sample
+spec:
+  model: hf
+  allowOnline: true
+  allowCodeExecution: false
+  logSamples: true
+  limit: "10"
+  modelArgs:
+    - { name: pretrained, value: EleutherAI/pythia-70m }
+  taskList:
+    taskNames: [arc_easy]
+---
+# Variant B: evaluate a model already served on the cluster via vLLM/KServe
+# (OpenAI-compatible). Point base_url at the KServe predictor + /v1/completions.
+# apiVersion: trustyai.opendatahub.io/v1alpha1
+# kind: LMEvalJob
+# metadata:
+#   name: evaljob-vllm-arceasy
+# spec:
+#   model: local-completions
+#   allowOnline: true
+#   logSamples: true
+#   limit: "10"
+#   modelArgs:
+#     - { name: base_url, value: http://<isvc>-predictor.<ns>.svc.cluster.local:8080/v1/completions }
+#     - { name: model, value: <served-model-name> }
+#     - { name: tokenizer, value: RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic }
+#     - { name: num_concurrent, value: "1" }
+#     - { name: tokenized_requests, value: "False" }
+#   taskList:
+#     taskNames: [arc_easy]
