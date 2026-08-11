@@ -1,22 +1,33 @@
 ---
-# Wire the OGX server's OpenTelemetry export into MLflow.
+# Wire the OGX server's OpenTelemetry traces into MLflow.
 #
-# OGX is OTel-native: setting OTEL_EXPORTER_OTLP_ENDPOINT turns on OTLP push, and
-# MLflow >= 3.10 ingests OTLP directly at /v1/traces, routing to an experiment via
-# the x-mlflow-experiment-id header. So the two connect with no collector in
-# between — this task just discovers the endpoint and the experiment id, then sets
-# the ogx_telemetry_* facts that ogxserver.yaml.j2 renders.
+# MLflow 3.13 as RHOAI ships it DOES have an OTLP receiver, but four things about
+# it are non-obvious and each fails differently:
+#
+#  1. The OTLP path is at the ROOT — https://<svc>:8443/v1/traces — NOT under the
+#     server's `--static-prefix=/mlflow`. Every REST API call IS under /mlflow.
+#     Posting to /mlflow/v1/traces returns 404.
+#  2. It is HTTPS with the OpenShift service CA. Without
+#     OTEL_EXPORTER_OTLP_CERTIFICATE the export fails TLS and traces vanish.
+#  3. It runs `--app-name=kubernetes-auth --enable-workspaces
+#     --workspace-store-uri=kubernetes://`, so every request needs a bearer token
+#     AND an `x-mlflow-workspace: <namespace>` header. Without the workspace it
+#     answers 400 "Workspace context is required for this request".
+#  4. Authorization is a SelfSubjectAccessReview. The OTLP route maps to
+#     verb `update` on resource `experiments` in API group `mlflow.kubeflow.org`,
+#     with the resource NAME parsed from the `x-mlflow-experiment-id` header —
+#     so the caller needs that RBAC *and* must send the experiment id, or it is
+#     403 PERMISSION_DENIED. The stock `edit` role does NOT cover it.
 #
 # Self-skipping: no MLflow on the cluster means OGX deploys exactly as before.
-# Run BEFORE the OGXServer/LSD is applied — these facts feed its template.
+# Run BEFORE the OGXServer is applied — these facts feed its template.
 
 - name: MLflow — start with tracing off
   ansible.builtin.set_fact:
     ogx_mlflow_found: false
 
-# The MLflow CR publishes its own in-cluster address in status, complete with the
-# scheme. RHOAI's operand is HTTPS on 8443 — not the HTTP/5000 that upstream
-# MLflow defaults to — so trust the CR over any guess we make from a Service.
+# The MLflow CR publishes its own in-cluster address, scheme included — RHOAI's
+# operand is HTTPS on 8443, not the HTTP/5000 upstream MLflow defaults to.
 - name: MLflow — ask the MLflow CR for its address
   ansible.builtin.command: >-
     oc get mlflow -o jsonpath={.items[0].status.address.url}
@@ -24,138 +35,187 @@
   changed_when: false
   failed_when: false
 
-- name: MLflow — use the address published by the CR
+- name: MLflow — record the address
   ansible.builtin.set_fact:
     ogx_mlflow_found: true
-    ogx_mlflow_endpoint: "{{ _mlflow_cr.stdout | trim }}"
-    ogx_mlflow_service: "(from MLflow CR)"
-    ogx_mlflow_namespace: "{{ rhoai_applications_namespace | default('redhat-ods-applications') }}"
+    ogx_mlflow_api_base: "{{ _mlflow_cr.stdout | trim }}"
+    # OTLP lives at the root, so strip the /mlflow static prefix the REST API uses.
+    ogx_mlflow_root: "{{ (_mlflow_cr.stdout | trim) | regex_replace('/mlflow/?$', '') }}"
   when: (_mlflow_cr.stdout | default('') | trim) is match('^https?://.+')
 
-# In-cluster Service first: the OTLP exporter runs inside the OGX pod, so a
-# ClusterIP is the right target — a Route would send the traffic out through the
-# router and back in for no reason.
-- name: MLflow — look for a tracking Service (fallback when there is no MLflow CR)
-  when: not (ogx_mlflow_found | bool)
-  ansible.builtin.shell: |
-    set -o pipefail
-    oc get svc -A -o json 2>/dev/null | python3 -c '
-    import json, sys
-    try:
-        items = json.load(sys.stdin).get("items", [])
-    except Exception:
-        items = []
-    want = {{ (ogx_mlflow_service_names | default(["mlflow", "mlflow-server", "mlflow-tracking"])) | to_json }}
-    # The operator ships its own Services (…-controller-manager-metrics-service)
-    # whose names also contain "mlflow". Pointing OGX'"'"'s OTLP exporter at an
-    # operator metrics port would look wired-up and silently drop every trace, so
-    # exclude the control-plane Services explicitly.
-    deny = {{ (ogx_mlflow_service_exclude | default(["controller-manager", "-operator", "metrics", "webhook"])) | to_json }}
-    best = None
-    for s in items:
-        name = s["metadata"]["name"]
-        if not any(w in name for w in want):
-            continue
-        if any(d in name for d in deny):
-            continue
-        ports = [p.get("port") for p in (s.get("spec", {}).get("ports") or [])]
-        port = next((p for p in ports if p in (5000, 8080, 80)), ports[0] if ports else None)
-        if port is None:
-            continue
-        # Prefer an exact name match over a fuzzy one.
-        score = 0 if name in want else 1
-        cand = (score, s["metadata"]["namespace"], name, port)
-        if best is None or cand < best:
-            best = cand
-    if best:
-        print("%s|%s|%s" % (best[1], best[2], best[3]))
-    '
-  args:
-    executable: /bin/bash
-  register: _mlflow_svc
-  changed_when: false
-  failed_when: false
-
-- name: MLflow — no tracking server found; OGX tracing stays off
+- name: MLflow — not installed; OGX tracing stays off
   ansible.builtin.debug:
     msg: >-
-      No MLflow tracking Service found, so OGX telemetry is not being wired up.
-      Enable the feature with
-      `./ansible-runner.sh features -e rhoai_enabled_features=...,ogx_tracing`,
-      or point at an external one with -e ogx_otlp_endpoint=<url>.
-  when:
-    - not (ogx_mlflow_found | bool)
-    - (_mlflow_svc.stdout | default('') | trim) | length == 0
+      No MLflow CR found, so OGX telemetry is not being wired up. Enable it with
+      `./ansible-runner.sh features -e rhoai_enabled_features=...,mlflow`.
+  when: not (ogx_mlflow_found | bool)
 
-- name: MLflow — endpoint facts from the Service fallback
-  ansible.builtin.set_fact:
-    ogx_mlflow_found: true
-    ogx_mlflow_namespace: "{{ _p[0] }}"
-    ogx_mlflow_service: "{{ _p[1] }}"
-    ogx_mlflow_endpoint: "http://{{ _p[1] }}.{{ _p[0] }}.svc.cluster.local:{{ _p[2] }}"
-  vars:
-    _p: "{{ (_mlflow_svc.stdout | default('') | trim).split('|') }}"
-  when:
-    - not (ogx_mlflow_found | bool)
-    - (_mlflow_svc.stdout | default('') | trim) | length > 0
-
-- name: MLflow — configure OGX to export traces
+- name: MLflow — wire OGX traces
   when: ogx_mlflow_found | bool
   block:
 
-    # Traces land in an experiment, not loose. Resolve the configured name to an
-    # id via the MLflow REST API, creating it when absent. Falls back to "0"
-    # (MLflow's Default experiment) so a failure here never blocks the deploy.
-    - name: MLflow — resolve or create the experiment
+    # The SelfSubjectAccessReview behind the OTLP route checks `update` on
+    # `experiments` in mlflow.kubeflow.org, scoped to the workspace namespace.
+    - name: MLflow — RBAC for the OGX ServiceAccount in the workspace namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          - apiVersion: rbac.authorization.k8s.io/v1
+            kind: Role
+            metadata:
+              name: mlflow-workspace-writer
+              namespace: "{{ ogx_namespace }}"
+            rules:
+              - apiGroups: ["mlflow.kubeflow.org"]
+                resources: ["experiments", "datasets", "registeredmodels"]
+                verbs: ["get", "list", "create", "update"]
+          - apiVersion: rbac.authorization.k8s.io/v1
+            kind: RoleBinding
+            metadata:
+              name: mlflow-workspace-writer-{{ ogx_server_name | default('rhoai-ogx') }}
+              namespace: "{{ ogx_namespace }}"
+            roleRef:
+              apiGroup: rbac.authorization.k8s.io
+              kind: Role
+              name: mlflow-workspace-writer
+            subjects:
+              - kind: ServiceAccount
+                name: "{{ ogx_service_account | default('rhoai-ogx-sa') }}"
+                namespace: "{{ ogx_namespace }}"
+
+    # OTEL_EXPORTER_OTLP_HEADERS is a STATIC env value, so it cannot carry the
+    # pod's projected (rotating) token. A manually created
+    # kubernetes.io/service-account-token Secret is still populated by the token
+    # controller and does not expire, which is what makes a static header viable.
+    - name: MLflow — long-lived token for the OGX ServiceAccount
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ ogx_mlflow_token_secret }}"
+            namespace: "{{ ogx_namespace }}"
+            annotations:
+              kubernetes.io/service-account.name: "{{ ogx_service_account | default('rhoai-ogx-sa') }}"
+          type: kubernetes.io/service-account-token
+
+    - name: MLflow — wait for the token controller to populate it
+      ansible.builtin.command: >-
+        oc get secret {{ ogx_mlflow_token_secret }} -n {{ ogx_namespace }}
+        -o jsonpath={.data.token}
+      register: _ogx_mlflow_tok
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 5
+      until: (_ogx_mlflow_tok.stdout | default('') | trim | length) > 0
+
+    # There is no Route to MLflow, so the experiment must be created from inside
+    # the cluster, as the same ServiceAccount that will later export.
+    - name: MLflow — create or resolve the experiment
       ansible.builtin.shell: |
         set -o pipefail
-        oc run mlflow-exp-{{ 99999 | random }} --rm -i --restart=Never \
-          -n {{ ogx_namespace }} --timeout=120s --quiet \
+        oc run ogx-mlflow-exp-{{ 99999 | random }} --rm -i --restart=Never \
+          -n {{ ogx_namespace }} --timeout=180s --quiet \
+          --overrides='{"spec":{"serviceAccountName":"{{ ogx_service_account | default('rhoai-ogx-sa') }}"}}' \
           --image={{ mcp_register_image | default('registry.access.redhat.com/ubi9/python-311') }} -- \
           python3 -c '
-        import json, urllib.request
-        base = "{{ ogx_mlflow_endpoint }}/api/2.0/mlflow/experiments"
-        name = "{{ ogx_mlflow_experiment | default("ogx") }}"
+        import json, urllib.request, ssl
+        ctx = ssl.create_default_context(cafile="/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt")
+        tok = open("/var/run/secrets/kubernetes.io/serviceaccount/token").read().strip()
+        api = "{{ ogx_mlflow_api_base }}/api/2.0/mlflow/experiments"
+        hdr = {"Authorization": "Bearer " + tok,
+               "x-mlflow-workspace": "{{ ogx_namespace }}",
+               "Content-Type": "application/json"}
         def call(path, data=None):
-            req = urllib.request.Request(
-                base + path,
-                data=json.dumps(data).encode() if data is not None else None,
-                headers={"Content-Type": "application/json"},
-                method="POST" if data is not None else "GET")
-            with urllib.request.urlopen(req, timeout=20) as r:
+            req = urllib.request.Request(api + path, headers=hdr,
+                                         data=json.dumps(data).encode() if data else None,
+                                         method="POST" if data else "GET")
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
                 return json.load(r)
         try:
-            print(call("/get-by-name?experiment_name=" + name)["experiment"]["experiment_id"])
+            print(call("/create", {"name": "{{ ogx_mlflow_experiment | default('ogx') }}"})["experiment_id"])
         except Exception:
             try:
-                print(call("/create", {"name": name})["experiment_id"])
+                print(call("/get-by-name?experiment_name={{ ogx_mlflow_experiment | default('ogx') }}")["experiment"]["experiment_id"])
             except Exception:
-                print("0")
-        ' 2>/dev/null | tail -1
+                print("")
+        ' 2>/dev/null | tr -d '\r' | tail -1
       args:
         executable: /bin/bash
-      register: _mlflow_exp
+      register: _ogx_mlflow_exp
       changed_when: false
       failed_when: false
 
-    - name: MLflow — turn on OGX telemetry
+    - name: MLflow — experiment id
       ansible.builtin.set_fact:
-        ogx_telemetry_enabled: true
-        ogx_otlp_endpoint: "{{ ogx_mlflow_endpoint }}"
-        ogx_otlp_headers: "x-mlflow-experiment-id={{ _exp_id }}"
-      vars:
-        _exp_id: >-
-          {{ (_mlflow_exp.stdout | default('') | trim | regex_search('^[0-9]+$'))
-             | default(ogx_mlflow_experiment_id_fallback | default('0'), true) }}
+        ogx_mlflow_experiment_id: "{{ (_ogx_mlflow_exp.stdout | default('') | trim | regex_search('^[0-9]+$')) | default('', true) }}"
 
-    - name: MLflow — tracing wired
+    - name: MLflow — could not resolve an experiment
       ansible.builtin.debug:
-        msg:
-          - "MLflow: {{ ogx_mlflow_service }} in {{ ogx_mlflow_namespace }}"
-          - "OGX exports OTLP to {{ ogx_otlp_endpoint }}/v1/traces"
-          - "Headers: {{ ogx_otlp_headers }}"
-          - >-
-            METRICS work from these env vars alone. TRACES additionally need the
-            server launched under `opentelemetry-instrument`, which requires the
-            distribution image to ship opentelemetry-distro — set
-            ogx_workload_command/ogx_workload_args if it does.
+        msg: >-
+          Could not create or find the MLflow experiment
+          '{{ ogx_mlflow_experiment | default('ogx') }}' in workspace
+          {{ ogx_namespace }}, so tracing stays off — the OTLP route authorizes
+          against the experiment named by x-mlflow-experiment-id and would 403.
+          Output was: {{ (_ogx_mlflow_exp.stdout | default('')) | truncate(200) }}
+      when: (ogx_mlflow_experiment_id | length) == 0
+
+    - name: MLflow — turn on OGX telemetry
+      when: (ogx_mlflow_experiment_id | length) > 0
+      block:
+        # The whole header string lives in a Secret because it embeds the bearer
+        # token; the OGXServer CR only references it.
+        - name: MLflow — OTLP headers Secret
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: "{{ ogx_otlp_headers_secret }}"
+                namespace: "{{ ogx_namespace }}"
+              type: Opaque
+              stringData:
+                # W3C-style list the OTel SDK parses: key=value pairs, comma separated.
+                headers: >-
+                  Authorization=Bearer {{ _ogx_mlflow_tok.stdout | b64decode }},x-mlflow-workspace={{ ogx_namespace }},x-mlflow-experiment-id={{ ogx_mlflow_experiment_id }}
+
+        - name: MLflow — telemetry facts for the OGXServer template
+          ansible.builtin.set_fact:
+            ogx_telemetry_enabled: true
+            # Base URL only — the exporter appends /v1/traces itself.
+            ogx_otlp_endpoint: "{{ ogx_mlflow_root }}"
+            ogx_otlp_ca_file: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+            ogx_otlp_headers_from_secret: true
+
+        # Env vars alone do not produce SPANS — the process must run under
+        # `opentelemetry-instrument`, which auto-instruments uvicorn/httpx. The
+        # stock entrypoint is a version-detection shell script that ends in
+        # `exec uvicorn ogx.core.server.server:create_app ...`; this reproduces
+        # that exec line under the wrapper, keeping the same OGX_PORT/OGX_WORKERS
+        # handling. Only safe because this distribution image really does ship
+        # opentelemetry-distro (verified: /opt/app-root/bin/opentelemetry-instrument).
+        - name: MLflow — run OGX under opentelemetry-instrument (traces need it)
+          ansible.builtin.set_fact:
+            ogx_workload_command:
+              - /bin/sh
+              - -c
+            ogx_workload_args:
+              - >-
+                exec opentelemetry-instrument uvicorn ogx.core.server.server:create_app
+                --host 0.0.0.0 --port ${OGX_PORT:-8321} --workers ${OGX_WORKERS:-1} --factory
+          when: ogx_otel_autoinstrument | default(true) | bool
+
+        - name: MLflow — tracing wired
+          ansible.builtin.debug:
+            msg:
+              - "MLflow:     {{ ogx_mlflow_api_base }}"
+              - "OTLP:       {{ ogx_otlp_endpoint }}/v1/traces  (root, NOT under /mlflow)"
+              - "Workspace:  {{ ogx_namespace }}   experiment: {{ ogx_mlflow_experiment | default('ogx') }} (id {{ ogx_mlflow_experiment_id }})"
+              - "Headers:    from Secret {{ ogx_otlp_headers_secret }} (bearer token never enters the CR)"
+              - >-
+                Traces additionally need the server started under
+                `opentelemetry-instrument` — set ogx_workload_command when the
+                distribution image ships opentelemetry-distro (this one does).

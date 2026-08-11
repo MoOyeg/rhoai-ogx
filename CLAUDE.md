@@ -350,6 +350,37 @@ export KUBECONFIG=/path/to/kubeconfig
 - Prefer serving the model whose modelcar exists under its **true name**: the ISVC name is the
   `--served-model-name` and any OGX `INFERENCE_MODEL` must equal it.
 
+## OGX traces into MLflow (works, but five things must all be right)
+- RHOAI's MLflow 3.13 **does** have an OTLP receiver, but it is at the **ROOT** —
+  `https://mlflow.<ns>.svc:8443/v1/traces` — NOT under the server's `--static-prefix=/mlflow`.
+  Every REST API call IS under `/mlflow`. Posting to `/mlflow/v1/traces` is a 404, which reads
+  exactly like "MLflow cannot ingest OTLP" and is the wrong conclusion.
+- It is **HTTPS with the OpenShift service CA**. Without
+  `OTEL_EXPORTER_OTLP_CERTIFICATE=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt`
+  the export fails TLS verification (curl without the CA gets `000`) and traces vanish silently.
+- It runs `--app-name=kubernetes-auth --enable-workspaces --workspace-store-uri=kubernetes://`,
+  so every request needs a bearer token **and** an `x-mlflow-workspace: <namespace>` header —
+  workspaces are namespaces. Without it: `400 Workspace context is required for this request`.
+- Authorization is a **SelfSubjectAccessReview** (`MLFLOW_K8S_AUTH_AUTHORIZATION_MODE`). The OTLP
+  route maps to verb **`update`** on resource **`experiments`** in API group
+  **`mlflow.kubeflow.org`** (`auth/rules_base.py`, `OTLP_TRACES_PATH`), with the resource NAME
+  parsed from the **`x-mlflow-experiment-id`** header. So the caller needs that RBAC *and* must
+  send the experiment id, or it is `403 PERMISSION_DENIED`. The stock `edit` role does NOT
+  cover it — grant a Role on `mlflow.kubeflow.org/experiments` instead. Listing workspaces
+  succeeds under far weaker rights, so "the SA can see the workspace" proves nothing.
+- **Env vars alone give METRICS, not traces.** Spans only exist if the process runs under
+  `opentelemetry-instrument`. This distribution image does ship opentelemetry-distro
+  (`/opt/app-root/bin/opentelemetry-instrument`), so `workload.overrides.command` reproduces the
+  entrypoint's final `exec uvicorn ogx.core.server.server:create_app ...` under the wrapper.
+  `/proc/1/cmdline` then shows plain uvicorn — the wrapper execs its target, that is normal.
+- `OTEL_EXPORTER_OTLP_HEADERS` is a **static env value**, so it cannot carry the pod's projected
+  (rotating) token. A hand-created `kubernetes.io/service-account-token` Secret is still
+  populated by the token controller and does not expire; the whole header string (token +
+  workspace + experiment id) lives in a Secret so nothing lands in the CR.
+- Verified live: three chat calls through OGX produced traces in the `ogx` experiment with real
+  latencies and `OK` status, readable at `/mlflow/api/2.0/mlflow/traces?experiment_ids=<id>`
+  (note `/api/3.0/.../traces/search` requires a `locations` parameter).
+
 ## TrustyAI Removed makes the Gen AI playground 500 on EVERY chat call
 - Symptom: the playground reports `[http_500] HTTP error! status: 500` when calling a model —
   the model itself is fine. `POST /v1/chat/completions` and `/v1/responses` against OGX both

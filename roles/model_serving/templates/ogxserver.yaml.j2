@@ -199,13 +199,35 @@ spec:
     replicas: {{ ogx_replicas | default(1) }}
     storage:
       size: {{ ogx_storage_size | default('10Gi') }}
-{% if (ogx_use_override_config | default(false) | bool) and ((ogx_openai_enabled | default(false) | bool) or (ogx_bedrock_enabled | default(false) | bool)) and not (ogx_telemetry_enabled | default(false) | bool) and ((ogx_workload_command | default([]) | length) == 0) %}
+{# Composed as ONE block on purpose: these used to be mutually exclusive
+   branches, so turning telemetry on in overrideConfig mode silently dropped the
+   provider Secret env and the openai/bedrock provider lost its credential.
+   NOTE no '-' whitespace control here — it eats the newline after the previous
+   line and welds `overrides:` onto it. #}
+{% set _need_secret_env = (ogx_use_override_config | default(false) | bool)
+      and ((ogx_openai_enabled | default(false) | bool) or (ogx_bedrock_enabled | default(false) | bool)) %}
+{% set _need_telemetry = ogx_telemetry_enabled | default(false) | bool %}
+{% set _need_command = (ogx_workload_command | default([]) | length) > 0 %}
+{% if _need_secret_env or _need_telemetry or _need_command %}
     overrides:
-      # In overrideConfig mode the operator does not parse spec.providers, so it
-      # never wires the provider Secrets into the pod. The run config refers to
-      # these by ${env.*}; they are delivered here by reference, so the
-      # credential still never appears in a ConfigMap or in this CR.
+{% if _need_command %}
+      # Escape hatch for OTel AUTO-instrumentation, which is what actually
+      # produces TRACES: the process must be launched under
+      # `opentelemetry-instrument`. That requires the distribution image to ship
+      # opentelemetry-distro + opentelemetry-exporter-otlp — if it does not, the
+      # wrapper is not on PATH and the server will not start. Left empty by
+      # default for exactly that reason; metrics below need no wrapper.
+      command: {{ ogx_workload_command | to_json }}
+{% if (ogx_workload_args | default([]) | length) > 0 %}
+      args: {{ ogx_workload_args | to_json }}
+{% endif %}
+{% endif %}
       env:
+{% if _need_secret_env %}
+        # In overrideConfig mode the operator does not parse spec.providers, so it
+        # never wires the provider Secrets into the pod. The run config refers to
+        # these by ${env.*}; they are delivered here by reference, so the
+        # credential still never appears in a ConfigMap or in this CR.
 {% if ogx_openai_enabled | default(false) | bool %}
         - name: OGX_OPENAI_COMPATIBLE_API_KEY
           valueFrom:
@@ -222,22 +244,8 @@ spec:
         - name: AWS_REGION
           value: "{{ ogx_bedrock_region | default('us-east-1') }}"
 {% endif %}
-{% elif (ogx_telemetry_enabled | default(false) | bool) or ((ogx_workload_command | default([]) | length) > 0) %}
-    overrides:
-{% if (ogx_workload_command | default([]) | length) > 0 %}
-      # Escape hatch for OTel AUTO-instrumentation, which is what actually
-      # produces TRACES: the process must be launched under
-      # `opentelemetry-instrument`. That requires the distribution image to ship
-      # opentelemetry-distro + opentelemetry-exporter-otlp — if it does not, the
-      # wrapper is not on PATH and the server will not start. Left empty by
-      # default for exactly that reason; metrics below need no wrapper.
-      command: {{ ogx_workload_command | to_json }}
-{% if (ogx_workload_args | default([]) | length) > 0 %}
-      args: {{ ogx_workload_args | to_json }}
 {% endif %}
-{% endif %}
-{% if ogx_telemetry_enabled | default(false) | bool %}
-      env:
+{% if _need_telemetry %}
         # src/ogx/telemetry: OTLP push turns on purely from this being set.
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "{{ ogx_otlp_endpoint }}"
@@ -245,11 +253,27 @@ spec:
           value: "{{ ogx_otlp_protocol | default('http/protobuf') }}"
         - name: OTEL_SERVICE_NAME
           value: "{{ ogx_telemetry_service_name | default('ogx-server') }}"
-{% if (ogx_otlp_headers | default('')) | length > 0 %}
-        # MLflow routes incoming OTLP traces to an experiment by header, so
-        # exporting straight to its /v1/traces needs x-mlflow-experiment-id=<id>.
+{% if ogx_otlp_headers_from_secret | default(false) | bool %}
+        # MLflow needs three things in this header: the bearer token (its
+        # kubernetes-auth app), x-mlflow-workspace (it runs --enable-workspaces)
+        # and x-mlflow-experiment-id (the OTLP route authorizes against the
+        # experiment that names). It embeds a token, so it comes from a Secret —
+        # never inline in this CR.
+        - name: OTEL_EXPORTER_OTLP_HEADERS
+          valueFrom:
+            secretKeyRef:
+              name: {{ ogx_otlp_headers_secret | default('ogx-otlp-headers', true) }}
+              key: {{ ogx_otlp_headers_secret_key | default('headers') }}
+{% elif (ogx_otlp_headers | default('')) | length > 0 %}
         - name: OTEL_EXPORTER_OTLP_HEADERS
           value: "{{ ogx_otlp_headers }}"
+{% endif %}
+{% if (ogx_otlp_ca_file | default('')) | length > 0 %}
+        # MLflow's operand serves HTTPS with the OpenShift service CA, which is
+        # not in the exporter's default trust store — without this the export
+        # fails TLS verification and traces vanish with no error on the OGX side.
+        - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+          value: "{{ ogx_otlp_ca_file }}"
 {% endif %}
 {% if ogx_monitoring_enabled | default(true) | bool %}
         # The Prometheus scrape server binds LOOPBACK by default, which makes it

@@ -289,6 +289,17 @@ ogx_telemetry_enabled: false
 ogx_otlp_endpoint: ""                # base URL; the OTLP exporter appends /v1/traces
 ogx_otlp_protocol: "http/protobuf"
 ogx_otlp_headers: ""                 # e.g. "x-mlflow-experiment-id=1"
+# MLflow tracing plumbing (see roles/model_serving/tasks/mlflow_tracing.yml).
+ogx_service_account: "rhoai-ogx-sa"          # the SA the OGXServer operator runs the pod as
+ogx_mlflow_token_secret: "ogx-mlflow-token"  # long-lived SA token; a projected token rotates and a static header cannot follow it
+ogx_otlp_headers_secret: "ogx-otlp-headers"  # holds Authorization + x-mlflow-workspace + x-mlflow-experiment-id
+ogx_otlp_headers_secret_key: "headers"
+ogx_otlp_headers_from_secret: false          # set by mlflow_tracing.yml when it wires MLflow up
+ogx_otlp_ca_file: ""                         # service CA; without it the HTTPS export fails and traces vanish
+# Traces (as opposed to metrics) only exist if the server runs under
+# `opentelemetry-instrument`. Set false to export metrics only.
+ogx_otel_autoinstrument: true
+
 ogx_telemetry_service_name: "ogx-server"
 ogx_metrics_port: 9464               # OGX_METRICS_PORT / spec.monitoring.metricsPort
 # Opt-in trace wrapper, e.g.
