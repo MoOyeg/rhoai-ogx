@@ -272,6 +272,28 @@
         - ogx_use_ogxserver | bool
         - not (ogx_use_override_config | default(false) | bool)
 
+    # Recreate the Deployment when the config MODE actually changed. The operator
+    # regenerates config.yaml (status ConfigGenerated=True) but does NOT restore
+    # the `user-config` volume it dropped, so the pod keeps starting with no
+    # config mounted and falls back to the config baked into the distribution
+    # image — which is Postgres-backed and crashloops on
+    #   RuntimeError: Could not connect to PostgreSQL database server
+    # Deleting the Deployment makes the operator rebuild it correctly. Gated on
+    # the patches above having reported "patched", so a normal re-run is a no-op
+    # and does not bounce a healthy server.
+    - name: OGX — recreate the Deployment after a config-mode switch
+      kubernetes.core.k8s:
+        state: absent
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ ogx_server_name | default('rhoai-ogx') }}"
+        namespace: "{{ ogx_namespace }}"
+        wait: true
+      when:
+        - ogx_use_ogxserver | bool
+        - (_ogx_drop_typed is defined and _ogx_drop_typed.changed | default(false))
+          or (_ogx_drop_override is defined and _ogx_drop_override.changed | default(false))
+
     - name: OGX — OGXServer (typed providers -> vLLM, built-in external access)
       kubernetes.core.k8s:
         state: present

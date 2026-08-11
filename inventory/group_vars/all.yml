@@ -225,13 +225,23 @@ ogx_distribution_name_ogxserver: "rh"
 ogx_use_base_config: true
 ogx_base_config_cm: "ogx-base-config"
 # Full-config mode: supply the ENTIRE run config via spec.overrideConfig instead
-# of the typed spec.providers/resources. Required for anything the typed spec
-# cannot express — `vector_stores` defaults, `registered_resources.tool_groups`
-# (MCP servers), and an embedding model's `embedding_dimension`. Without it the
-# Gen AI playground's vector store fails with "Model 'None' not found" and MCP
-# servers cannot be attached at all, because newer OGX builds serve connectors
-# read-only and POST /v1/toolgroups 404s. Mutually exclusive with baseConfig.
-ogx_use_override_config: true
+# of the typed spec.providers/resources. It is the only way to express what the
+# typed spec cannot — `vector_stores` defaults, `registered_resources.tool_groups`
+# (MCP servers), and an embedding model's `embedding_dimension`.
+#
+# DEFAULT false: ogx-k8s-operator 0.11.0 (RHOAI 3.5.0-ea.2) does NOT action it.
+# The CR is accepted, but the operator generates and mounts NO config —
+#   status.conditions: ConfigGenerated=False
+#                      reason=ConfigGenerationInactive
+#                      "Declarative config generation is not active"
+# — so the server falls back to the config baked into the distribution image,
+# which is Postgres-backed, and crashloops on
+#   RuntimeError: Could not connect to PostgreSQL database server
+# (verified live). The operator gates this on the empty `ogx-operator-config`
+# ConfigMap in the applications namespace. Turn this on once that build honours
+# overrideConfig; until then the playground's vector store stays broken on 3.5
+# ("Model 'None' not found") and MCP servers cannot be attached to OGX at all.
+ogx_use_override_config: false
 ogx_override_config_cm: "ogx-override-config"
 # MCP servers to attach as OGX toolgroups, e.g.
 #   [{id: "mcp::kubernetes", uri: "http://kubernetes-mcp-server.devspaces-mcp.svc.cluster.local:8080/mcp"}]

@@ -278,11 +278,25 @@ export KUBECONFIG=/path/to/kubeconfig
   `granite-embedding-125m-english` the playground BFF hardcodes.
 - Net effect on the playground: `POST /v1/vector_stores` fails with
   **`{"error":{"message":"Model 'None' not found."}}`** because `vector_stores` is absent entirely.
-- **`spec.overrideConfig` is the only fix** — a FULL config.yaml, mutually exclusive with
-  `providers`, `resources`, `storage`, `disabledAPIs` and `baseConfig`
+- **`spec.overrideConfig` is the only mechanism that could fix it** — a FULL config.yaml,
+  mutually exclusive with `providers`, `resources`, `storage`, `disabledAPIs` and `baseConfig`
   (`ogx_use_override_config`, `ogx_override_config.yaml.j2`). Both it and `baseConfig` need the
   ConfigMap labelled `ogx.io/watch: "true"` or the operator's cached client returns NotFound
   while `oc get cm` shows the object.
+- **But ogx-k8s-operator 0.11.0 (3.5.0-ea.2) does NOT action overrideConfig.** The webhook
+  accepts the CR, then the operator generates and mounts NOTHING:
+  `ConfigGenerated=False, reason=ConfigGenerationInactive,
+  "Declarative config generation is not active"`. With no config mounted the server falls back
+  to the config baked into the distribution image, which is Postgres-backed, and crashloops on
+  `RuntimeError: Could not connect to PostgreSQL database server`. The gate appears to be the
+  (empty) `ogx-operator-config` ConfigMap in the applications namespace. So on this build the
+  playground vector store stays broken and MCP servers cannot be attached to OGX at all —
+  `ogx_use_override_config` defaults to **false** and the implementation waits for the operator.
+- **Switching config mode does not restore the Deployment's config volume.** After moving back
+  to the typed spec the operator re-reports `ConfigGenerated=True` but leaves the Deployment
+  without its `user-config` volume, so the pod keeps crashlooping on the image's Postgres
+  default. **Delete the Deployment** and the operator rebuilds it correctly — the role does this
+  automatically, but only when a mode-switch patch actually reported `patched`.
 - In override mode the operator no longer parses `spec.providers`, so it never wires the
   provider Secrets in — deliver them via `spec.workload.overrides.env[].valueFrom.secretKeyRef`
   (supported), never inline.
