@@ -299,3 +299,13 @@
   when:
     - "'mlflow' in effective_features"
     - create_default_mlflow | bool
+
+# --- NeMo Guardrails ----------------------------------------------------------
+# Guards the vLLM InferenceService directly. Also note: the trustyai component
+# being Removed is what makes the Gen AI playground 500 on every chat request,
+# because its BFF treats a missing trustyai.opendatahub.io group as fatal.
+- name: Guardrails — deploy NeMo Guardrails in front of the served model
+  ansible.builtin.include_tasks: nemoguardrails.yml
+  when:
+    - "'trustyai' in effective_features or 'model_monitoring' in effective_features"
+    - deploy_nemoguardrails | bool

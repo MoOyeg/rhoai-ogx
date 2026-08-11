@@ -350,6 +350,48 @@ export KUBECONFIG=/path/to/kubeconfig
 - Prefer serving the model whose modelcar exists under its **true name**: the ISVC name is the
   `--served-model-name` and any OGX `INFERENCE_MODEL` must equal it.
 
+## TrustyAI Removed makes the Gen AI playground 500 on EVERY chat call
+- Symptom: the playground reports `[http_500] HTTP error! status: 500` when calling a model —
+  the model itself is fine. `POST /v1/chat/completions` and `/v1/responses` against OGX both
+  return 200, from the route AND from inside `redhat-ods-applications`.
+- The BFF (`gen-ai-ui` sidecar) discovers NemoGuardrails CRs BEFORE proxying any chat request and
+  treats a missing API group as fatal rather than "no guardrails configured":
+  `failed to discover NemoGuardrails service: ... unable to retrieve the complete list of server
+  APIs: trustyai.opendatahub.io/v1alpha1: no matches for trustyai.opendatahub.io/v1alpha1`.
+  Nothing is broken — with `trustyai: Removed` the group simply does not exist (all APIServices
+  are Available). Setting **`trustyai: Managed`** registers
+  `nemoguardrails`/`guardrailsorchestrators`/`lmevaljobs`/`trustyaiservices` and the 500 clears.
+- Reproduce the BFF directly instead of guessing: it listens on **:8143** inside the dashboard
+  pod under `/gen-ai`, and requires the **`x-forwarded-access-token`** header (a bare
+  `Authorization:` gets `401 missing required Header`). Going through the dashboard Route instead
+  hits the OAuth proxy and returns the HTML login page. Routes worth knowing:
+  `/api/v1/lsd/models`, `/api/v1/lsd/responses` (the chat call), `/api/v1/aaa/{vectorstores,mcps,models}`.
+- The BFF also logs `failed to get ConfigMap "gen-ai-aa-vector-stores"` / `"gen-ai-aa-mcp-servers"`
+  — those are per-project AI-asset ConfigMaps and are NOT the 500: vectorstores returns
+  `{"data": []}` and mcps returns 404. Do not chase them.
+
+## NeMo Guardrails in front of a vLLM InferenceService
+- Guard the **KServe predictor directly**, not OGX: anything routed through OGX is guarded only
+  for callers who go via OGX, while the predictor stays open on its own Service.
+- `spec.nemoConfigs[]` takes `{name, configMaps[], default}`. Every file from those ConfigMaps is
+  mounted at `/app/config/<name>/`, and the entrypoint demands **three** files there — miss any
+  and the container crashloops with a plain message:
+  `config.yaml not found` (it is `config.yaml`, NOT `config.yml`), then `rails.co not found`.
+  So one ConfigMap must carry `config.yaml` + `prompts.yaml` + `rails.co`.
+- Renaming a key does NOT remove the old one — `kubernetes.core.k8s` merge-patches, so
+  `config.yml` and `config.yaml` both persisted. Apply the ConfigMap with **`force: true`**
+  (replace), and restart the Deployment: the server reads config only at start-up.
+- The OpenAI-compatible endpoint **forwards the request's `model` field to the backend**. Sending
+  the config id (`model: vllm-guardrails`) makes vLLM answer
+  `404 The model 'vllm-guardrails' does not exist`. Send the REAL model name and let
+  `default: true` select the config.
+- **Prompt shape decides whether the guardrail is usable.** The library looks for a leading
+  yes/no, so `prompts.yaml` must end with the canonical
+  `Question: Should ... be blocked (Yes or No)?` + `Answer:` form (plus a small `max_tokens`).
+  A looser "answer only yes or no" makes a small model reply in prose, which parses as "not no"
+  and blocks EVERYTHING — an 8B model refused "What is 2+2?". Verified after the fix: benign
+  prompts answer normally, prompt-extraction and credential requests are refused.
+
 ## The dashboard MCP catalog needs the MCP Lifecycle Operator
 - `mcpCatalog: true` + catalog-source ConfigMaps make the dashboard **list** MCP servers, but
   deploying one from the catalog creates an **`MCPServer`** CR. Without its CRD the UI fails with

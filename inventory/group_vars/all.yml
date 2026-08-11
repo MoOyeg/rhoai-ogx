@@ -465,6 +465,24 @@ autorag_run_name: "autorag-run"
 # The mlflow feature sets mlflowoperator: Managed, which deploys only the
 # operator. This creates the cluster-scoped MLflow CR that actually runs the
 # tracking server (HTTPS on 8443 — not upstream MLflow's HTTP/5000).
+# --- NeMo Guardrails ----------------------------------------------------------
+# Input/output guardrails in front of the vLLM InferenceService (the KServe
+# predictor itself — NOT OGX and not the remote Bedrock/OpenAI provider, so the
+# check sits as close to inference as possible). Needs the trustyai feature: the
+# NemoGuardrails kind lives in trustyai.opendatahub.io, and that group missing is
+# also why the Gen AI playground returns 500 on every chat request.
+deploy_nemoguardrails: true
+nemoguardrails_name: "nemo-guardrails"
+nemoguardrails_namespace: "{{ serving_namespace }}"
+nemoguardrails_config_name: "nemo-guardrails-config"
+nemoguardrails_config_id: "vllm-guardrails"     # directory under /app/config and the config id clients select
+nemoguardrails_replicas: 1
+nemoguardrails_max_tokens: 512
+nemoguardrails_temperature: 0.1
+# Leave empty to auto-discover the first Ready InferenceService in the namespace.
+nemoguardrails_model_name_override: ""
+nemoguardrails_model_endpoint_override: ""
+
 create_default_mlflow: true
 # The MLflow CR is a singleton the webhook forces to be named `mlflow`; this is
 # only used to look the object up.

@@ -1,0 +1,132 @@
+---
+# Deploy NeMo Guardrails in front of the vLLM InferenceService.
+#
+# Requires the trustyai component: NemoGuardrails lives in the
+# trustyai.opendatahub.io group, which only exists once trustyai is Managed.
+# That group missing is also what makes the Gen AI playground return HTTP 500 on
+# EVERY chat request — its BFF discovers NemoGuardrails CRs before proxying a
+# call and treats "no matches for trustyai.opendatahub.io/v1alpha1" as fatal
+# rather than "no guardrails configured".
+
+- name: Guardrails — is the NemoGuardrails CRD registered?
+  ansible.builtin.command: oc get crd nemoguardrails.trustyai.opendatahub.io
+  register: _ngr_crd
+  changed_when: false
+  failed_when: false
+  retries: 20
+  delay: 15
+  until: _ngr_crd.rc == 0
+
+- name: Guardrails — TrustyAI has not registered the CRD
+  ansible.builtin.debug:
+    msg: >-
+      nemoguardrails.trustyai.opendatahub.io is not registered, so guardrails were
+      skipped. Enable the trustyai feature:
+      ./ansible-runner.sh features -e 'rhoai_enabled_features=...,trustyai'
+  when: _ngr_crd.rc != 0
+
+- name: Guardrails — deploy
+  when: _ngr_crd.rc == 0
+  block:
+    # Guard the predictor DIRECTLY. Discover it rather than hardcoding, so this
+    # follows whichever model was actually served.
+    - name: Guardrails — find a Ready InferenceService to guard
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get isvc -n {{ nemoguardrails_namespace }} -o json 2>/dev/null | python3 -c '
+        import json, sys
+        try:
+            items = json.load(sys.stdin).get("items", [])
+        except Exception:
+            items = []
+        for i in items:
+            conds = i.get("status", {}).get("conditions", [])
+            if any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+                print(i["metadata"]["name"]); break
+        '
+      args:
+        executable: /bin/bash
+      register: _ngr_isvc
+      changed_when: false
+      failed_when: false
+      when: (nemoguardrails_model_name_override | default('')) | length == 0
+
+    - name: Guardrails — resolve the guarded endpoint
+      ansible.builtin.set_fact:
+        # KServe raw-deployment predictor DNS. The ISVC name is also the vLLM
+        # --served-model-name, so it doubles as the model id.
+        nemoguardrails_model_name: >-
+          {{ nemoguardrails_model_name_override
+             | default(_ngr_isvc.stdout | default('') | trim, true) }}
+        nemoguardrails_model_endpoint: >-
+          {{ nemoguardrails_model_endpoint_override
+             | default('http://' ~ (nemoguardrails_model_name_override
+                                    | default(_ngr_isvc.stdout | default('') | trim, true))
+                       ~ '-predictor.' ~ nemoguardrails_namespace
+                       ~ '.svc.cluster.local:8080/v1', true) }}
+
+    - name: Guardrails — no Ready InferenceService to guard
+      ansible.builtin.debug:
+        msg: >-
+          No Ready InferenceService found in {{ nemoguardrails_namespace }}, so
+          there is nothing to put guardrails in front of. Serve a model first
+          (./ansible-runner.sh models), or set
+          nemoguardrails_model_name_override + nemoguardrails_model_endpoint_override.
+      when: (nemoguardrails_model_name | default('') | trim | length) == 0
+
+    - name: Guardrails — NeMo config + NemoGuardrails CR
+      when: (nemoguardrails_model_name | default('') | trim | length) > 0
+      block:
+        # force: true REPLACES the ConfigMap rather than merge-patching it. A merge
+        # leaves keys that are no longer in the template behind — renaming
+        # config.yml to config.yaml left BOTH present, and a stale config file in
+        # the mount is exactly the kind of thing that silently wins.
+        - name: Guardrails — NeMo config ConfigMap (replaced, not merged)
+          kubernetes.core.k8s:
+            state: present
+            force: true
+            definition: >-
+              {{ (lookup('template', 'nemoguardrails.yaml.j2') | from_yaml_all | list)
+                 | selectattr('kind', 'equalto', 'ConfigMap') | first }}
+
+        - name: Guardrails — NemoGuardrails CR
+          kubernetes.core.k8s:
+            state: present
+            definition: >-
+              {{ (lookup('template', 'nemoguardrails.yaml.j2') | from_yaml_all | list)
+                 | selectattr('kind', 'equalto', 'NemoGuardrails') | first }}
+
+        # The server reads its config only at start-up, so a ConfigMap change
+        # needs the pod restarted to take effect.
+        - name: Guardrails — restart to pick up the config
+          ansible.builtin.command: >-
+            oc rollout restart deploy/{{ nemoguardrails_name }} -n {{ nemoguardrails_namespace }}
+          register: _ngr_restart
+          changed_when: _ngr_restart.rc == 0
+          failed_when: false
+
+        - name: Guardrails — wait for the rollout
+          ansible.builtin.shell: |
+            set -o pipefail
+            d=$(oc get deploy -n {{ nemoguardrails_namespace }} \
+                 -l app.kubernetes.io/instance={{ nemoguardrails_name }} \
+                 -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+            [ -n "$d" ] || d={{ nemoguardrails_name }}
+            oc rollout status deploy/"$d" -n {{ nemoguardrails_namespace }} --timeout=300s
+          args:
+            executable: /bin/bash
+          register: _ngr_rollout
+          changed_when: false
+          failed_when: false
+
+        - name: Guardrails — summary
+          ansible.builtin.debug:
+            msg:
+              - "NeMo Guardrails '{{ nemoguardrails_name }}' in {{ nemoguardrails_namespace }}"
+              - "  guarding: {{ nemoguardrails_model_name }} @ {{ nemoguardrails_model_endpoint }}"
+              - "  config id: {{ nemoguardrails_config_id }} (default)"
+              - "  rollout:   {{ 'ready' if (_ngr_rollout.rc | default(1)) == 0 else 'still starting — check `oc get nemoguardrails -n ' ~ nemoguardrails_namespace ~ '`' }}"
+              - >-
+                This guards the KServe predictor directly, so it applies to callers
+                of that endpoint. OGX still reaches the predictor unguarded — point
+                OGX's vLLM provider at the guardrails service to route it through.
