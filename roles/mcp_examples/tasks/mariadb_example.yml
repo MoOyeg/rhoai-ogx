@@ -1,0 +1,114 @@
+---
+# Make the dashboard catalog's MariaDB MCP server actually work.
+#
+# Deploying it straight from the catalog fails: the entry is a TEMPLATE with
+# literal <DB_HOST>/<DB_NAME>/<ALLOWED_HOSTS> placeholders, it references a
+# `mariadb-credentials` Secret that nothing creates (pod sits in
+# CreateContainerConfigError), and there is no MariaDB on the cluster to point it
+# at. This deploys the database, the Secret and a corrected MCPServer.
+
+- name: MariaDB — namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ mariadb_namespace }}"
+        labels:
+          opendatahub.io/dashboard: "true"
+
+# Reuse the existing password on a re-run, or the Deployment would be restarted
+# with credentials the initialised data directory does not recognise.
+- name: MariaDB — read the existing credentials Secret
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ mariadb_secret_name }}"
+    namespace: "{{ mariadb_namespace }}"
+  register: _mdb_secret
+
+- name: MariaDB — resolve passwords (reuse if present, else generate)
+  ansible.builtin.set_fact:
+    mariadb_password: >-
+      {{ (_mdb_secret.resources[0].data['db-password'] | b64decode)
+         if (_mdb_secret.resources | length > 0 and 'db-password' in (_mdb_secret.resources[0].data | default({})))
+         else (mariadb_password | default(lookup('password', '/dev/null length=24 chars=ascii_letters,digits'), true) ) }}
+    mariadb_root_password: >-
+      {{ (_mdb_secret.resources[0].data['root-password'] | b64decode)
+         if (_mdb_secret.resources | length > 0 and 'root-password' in (_mdb_secret.resources[0].data | default({})))
+         else (mariadb_root_password | default(lookup('password', '/dev/null length=24 chars=ascii_letters,digits'), true) ) }}
+
+- name: MariaDB — database, credentials and the corrected MCPServer
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mariadb_example.yaml.j2') | from_yaml_all | list }}"
+
+- name: MariaDB — wait for the database
+  ansible.builtin.command: >-
+    oc rollout status deploy/{{ mariadb_name }} -n {{ mariadb_namespace }} --timeout=300s
+  register: _mdb_rollout
+  changed_when: false
+  failed_when: false
+
+# An empty database makes a poor demo — the model can list tables and get
+# nothing back. Seed a small table so the MCP tools return real rows.
+#
+# Seeds as the APP user over TCP, not root: this image only reaches root through
+# the unix socket as the mysql OS user, so `mysql -u root` from an exec session
+# fails with ERROR 1045 (28000) Access denied. The app user already owns
+# MYSQL_DATABASE, which is all the seed needs.
+#
+# Prose stays OUT of the shell block below. Ansible runs a free-form shell/command
+# string through its argument splitter BEFORE executing it, so a lone apostrophe
+# in a `#` comment ("image's") aborts the whole play with
+#   failed at splitting arguments, either an unbalanced jinja2 block or quotes
+- name: MariaDB — seed a sample table
+  when:
+    - _mdb_rollout.rc == 0
+    - mariadb_seed_sample | bool
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc exec -n {{ mariadb_namespace }} deploy/{{ mariadb_name }} -- \
+      sh -c 'mysql -h 127.0.0.1 -u "$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE" -e "
+        CREATE TABLE IF NOT EXISTS products (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          name VARCHAR(80) NOT NULL,
+          category VARCHAR(40),
+          price DECIMAL(10,2),
+          in_stock INT
+        );
+        INSERT IGNORE INTO products (id, name, category, price, in_stock) VALUES
+          (1, \"Thinkpad T14\",   \"laptop\",     1299.00, 12),
+          (2, \"Mechanical Keyboard\", \"accessory\", 89.99, 40),
+          (3, \"4K Monitor\",     \"display\",     449.50,  7),
+          (4, \"USB-C Dock\",     \"accessory\",   199.00,  0);
+        SELECT COUNT(*) AS rows_now FROM products;"'
+  args:
+    executable: /bin/bash
+  register: _mdb_seed
+  changed_when: false
+  failed_when: false
+
+- name: MariaDB — wait for the MCP server to reconcile
+  ansible.builtin.command: >-
+    oc get mcpserver {{ mariadb_mcp_name }} -n {{ mariadb_namespace }}
+    -o jsonpath={.status.phase}
+  register: _mdb_mcp_phase
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 10
+  until: (_mdb_mcp_phase.stdout | default('') | trim) == 'Running'
+
+- name: MariaDB — summary
+  ansible.builtin.debug:
+    msg:
+      - "MariaDB:     {{ mariadb_name }}.{{ mariadb_namespace }}.svc.cluster.local:3306  db={{ mariadb_database }}  ({{ 'ready' if _mdb_rollout.rc == 0 else 'not ready' }})"
+      - "Sample data: {{ 'products table seeded' if (_mdb_seed.rc | default(1)) == 0 else 'not seeded — see `oc logs deploy/' ~ mariadb_name ~ ' -n ' ~ mariadb_namespace ~ '`' }}"
+      - "MCP server:  {{ mariadb_mcp_name }} -> phase {{ (_mdb_mcp_phase.stdout | default('unknown')) | trim }}"
+      - "  endpoint:  http://{{ mariadb_mcp_name }}.{{ mariadb_namespace }}.svc.cluster.local:{{ mariadb_mcp_port }}/mcp"
+      - >-
+        Credentials live in Secret {{ mariadb_secret_name }} (keys db-user,
+        db-password, db-name, root-password) — the same keys feed both the
+        database and the MCP server, so they cannot drift apart.

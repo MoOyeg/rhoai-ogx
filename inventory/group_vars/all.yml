@@ -412,6 +412,31 @@ mcp_lifecycle_server_read_only: true
 mcp_lifecycle_server_log_level: 5
 mcp_lifecycle_server_toolsets: ["core", "config"]
 
+# --- MariaDB MCP server example ----------------------------------------------
+# The dashboard catalog's MariaDB entry is a TEMPLATE: it leaves literal
+# <DB_HOST>/<DB_NAME>/<ALLOWED_HOSTS> placeholders, references a
+# `mariadb-credentials` Secret nothing creates (pod -> CreateContainerConfigError)
+# and assumes a MariaDB exists. This deploys the database + Secret + a corrected
+# MCPServer. Enable with -e deploy_mariadb_mcp_example=true.
+deploy_mariadb_mcp_example: false
+mariadb_namespace: "mariadb"
+mariadb_name: "mariadb"
+# registry.redhat.io has no rhel9/rhel10 mariadb-1011 tag; this is the SCL-style
+# image (container-entrypoint run-mysqld, MYSQL_* env) and is pullable.
+mariadb_image: "quay.io/fedora/mariadb-1011:latest"
+mariadb_storage_size: "5Gi"
+mariadb_user: "mcp"
+mariadb_database: "mcpdemo"
+mariadb_password: ""                  # "" -> generated once, then reused from the Secret
+mariadb_root_password: ""             # "" -> generated once, then reused from the Secret
+mariadb_secret_name: "mariadb-credentials"   # name the catalog's MCPServer expects
+mariadb_seed_sample: true             # a `products` table, so the tools return real rows
+mariadb_mcp_name: "mariadb-mcp"
+mariadb_mcp_image: "quay.io/rhoai-partner-mcp/ubi10-mariadb-mcp:1774297776"
+mariadb_mcp_port: 9001
+# The server rejects requests whose Host header is not listed; "*" for a demo.
+mariadb_mcp_allowed_hosts: "*"
+
 mcp_server_image: "docker.io/mcp/everything:latest"
 mcp_server_transport: "sse"          # sse (-> /sse) or streamableHttp (-> /mcp)
 mcp_server_port: 3001

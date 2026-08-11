@@ -1,0 +1,163 @@
+# A MariaDB for the MariaDB MCP server to talk to, plus a corrected MCPServer.
+#
+# The dashboard MCP catalog's MariaDB entry ships a TEMPLATE, not a working CR:
+# it leaves literal `<DB_HOST>` / `<DB_NAME>` / `<ALLOWED_HOSTS>` placeholders and
+# references a `mariadb-credentials` Secret that nothing creates. Deploying it
+# as-is leaves the pod in CreateContainerConfigError with
+#   secret "mariadb-credentials" not found
+# and there is no database to point it at either.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ mariadb_secret_name }}
+  namespace: {{ mariadb_namespace }}
+type: Opaque
+stringData:
+  # db-user / db-password are the key names the catalog's MCPServer expects.
+  # The database itself is configured from the SAME keys so there is one source
+  # of truth and no chance of the two drifting apart.
+  db-user: "{{ mariadb_user }}"
+  db-password: "{{ mariadb_password }}"
+  db-name: "{{ mariadb_database }}"
+  root-password: "{{ mariadb_root_password }}"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ mariadb_name }}-data
+  namespace: {{ mariadb_namespace }}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ mariadb_storage_size | default('5Gi') }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ mariadb_name }}
+  namespace: {{ mariadb_namespace }}
+  labels:
+    app: {{ mariadb_name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ mariadb_name }}
+  strategy:
+    # The PVC is RWO, so a rolling update would deadlock: the new pod cannot
+    # attach the volume until the old one releases it.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: {{ mariadb_name }}
+    spec:
+      containers:
+        - name: mariadb
+          image: {{ mariadb_image }}
+          env:
+            - name: MYSQL_USER
+              valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-user } }
+            - name: MYSQL_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-password } }
+            - name: MYSQL_DATABASE
+              valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-name } }
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: root-password } }
+          ports:
+            - containerPort: 3306
+              name: mysql
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "mysqladmin ping -h 127.0.0.1 -u root -p\"$MYSQL_ROOT_PASSWORD\""]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 3306 }
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ mariadb_name }}-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ mariadb_name }}
+  namespace: {{ mariadb_namespace }}
+spec:
+  selector:
+    app: {{ mariadb_name }}
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+---
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: {{ mariadb_mcp_name }}
+  namespace: {{ mariadb_namespace }}
+  labels:
+    opendatahub.io/dashboard: "true"
+spec:
+  source:
+    type: ContainerImage
+    containerImage:
+      ref: {{ mariadb_mcp_image }}
+  config:
+    port: {{ mariadb_mcp_port }}
+    path: /mcp
+    storage:
+      # The image opens /app/logs/mcp_server.log with a RotatingFileHandler at
+      # import time, but the operator runs the container with a read-only root
+      # filesystem, so it dies before serving anything:
+      #   OSError: [Errno 30] Read-only file system: '/app/logs/mcp_server.log'
+      # An EmptyDir makes just that path writable without relaxing the rest.
+      # permissions defaults to ReadOnly for EVERY mount type, so an EmptyDir
+      # without it is mounted read-only and the container still dies on the same
+      # "Read-only file system" error — with a volume visibly attached, which
+      # makes it look like the mount simply did not work.
+      - path: {{ mariadb_mcp_log_dir | default('/app/logs') }}
+        permissions: ReadWrite
+        source:
+          type: EmptyDir
+          emptyDir: {}
+    arguments:
+      - python
+      - src/server.py
+      - --host
+      - 0.0.0.0
+      - --transport
+      - http
+      - --port
+      - "{{ mariadb_mcp_port }}"
+    env:
+      # The catalog template listed DB_USER and DB_PASSWORD TWICE — once with a
+      # literal "<DB_USER>" placeholder and again as a secretKeyRef. Duplicate
+      # names in a container's env are resolved last-wins, so it happened to work
+      # out, but it is ambiguous and hides the placeholders. Declared once here.
+      - name: DB_USER
+        valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-user } }
+      - name: DB_PASSWORD
+        valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-password } }
+      - name: DB_NAME
+        valueFrom: { secretKeyRef: { name: {{ mariadb_secret_name }}, key: db-name } }
+      # In-cluster Service DNS for the database above.
+      - name: DB_HOST
+        value: "{{ mariadb_name }}.{{ mariadb_namespace }}.svc.cluster.local"
+      - name: DB_PORT
+        value: "3306"
+      # The MCP server refuses requests whose Host header is not on this list;
+      # left as "<ALLOWED_HOSTS>" it rejects everything.
+      - name: ALLOWED_HOSTS
+        value: "{{ mariadb_mcp_allowed_hosts }}"

@@ -381,6 +381,38 @@ export KUBECONFIG=/path/to/kubeconfig
   latencies and `OK` status, readable at `/mlflow/api/2.0/mlflow/traces?experiment_ids=<id>`
   (note `/api/3.0/.../traces/search` requires a `locations` parameter).
 
+## The dashboard MCP catalog's MariaDB entry is a template, not a deployable server
+- Deploying it from the catalog leaves the pod in **CreateContainerConfigError**:
+  `secret "mariadb-credentials" not found`. The catalog entry ships literal
+  `<DB_USER>` / `<DB_HOST>` / `<DB_NAME>` / `<ALLOWED_HOSTS>` placeholders, references a Secret
+  nothing creates, and assumes a MariaDB already exists — there is none on an RHOAI cluster.
+  (`rhoai-model-registries/example-db` is the model registry's own MySQL; do not point an
+  LLM-driven MCP server at it.) `roles/mcp_examples/tasks/mariadb_example.yml` deploys the
+  database, the Secret and a corrected CR.
+- The generated CR also lists **`DB_USER` and `DB_PASSWORD` twice** — once as a placeholder
+  literal and once as a secretKeyRef. Duplicate env names resolve last-wins so it happens to
+  work, but it hides the placeholders. Declare each once.
+- **`spec.config.storage[].permissions` defaults to `ReadOnly` for EVERY mount type**, EmptyDir
+  included. The MariaDB MCP image opens `/app/logs/mcp_server.log` with a RotatingFileHandler at
+  import time and the operator runs it with a read-only root filesystem, so it crashloops on
+  `OSError: [Errno 30] Read-only file system`. Mounting an EmptyDir there is not enough — without
+  `permissions: ReadWrite` the identical error persists *with a volume visibly attached*, which
+  reads as "the mount did not work".
+- The SCL MariaDB image (`quay.io/fedora/mariadb-1011`; registry.redhat.io has no rhel9/rhel10
+  `mariadb-1011` tag) only reaches **root through the unix socket as the mysql OS user**, so
+  `oc exec ... mysql -u root -p"$MYSQL_ROOT_PASSWORD"` fails with
+  `ERROR 1045 (28000): Access denied for user 'root'@'localhost'`. Seed as `$MYSQL_USER` over
+  `-h 127.0.0.1`; that user already owns `$MYSQL_DATABASE`.
+
+## Ansible splits free-form shell/command strings before running them
+- A `#` comment INSIDE an `ansible.builtin.shell: |` block is still parsed by Ansible's argument
+  splitter. One unbalanced apostrophe in prose ("this image's root account") aborts the entire
+  play at load time with
+  `ERROR! failed at splitting arguments, either an unbalanced jinja2 block or quotes`
+  — and because the file fails to parse, NO task in it runs, so the cluster looks untouched and
+  the error points at the task rather than the comment. Keep prose above the task (the same rule
+  as the Jinja `#` trap), or balance every quote inside the block.
+
 ## TrustyAI Removed makes the Gen AI playground 500 on EVERY chat call
 - Symptom: the playground reports `[http_500] HTTP error! status: 500` when calling a model —
   the model itself is fine. `POST /v1/chat/completions` and `/v1/responses` against OGX both

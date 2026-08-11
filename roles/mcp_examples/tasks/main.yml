@@ -31,6 +31,11 @@
       delay: 10
       until: (_mcplo_srv.stdout | default('') | trim | length) > 0
 
+# Optional: a working MariaDB MCP server (database + credentials + corrected CR).
+- name: MCP — MariaDB MCP example
+  ansible.builtin.include_tasks: mariadb_example.yml
+  when: deploy_mariadb_mcp_example | bool
+
 - name: MCP — derive the MCP server endpoint URL
   ansible.builtin.set_fact:
     mcp_server_path: "{{ '/sse' if mcp_server_transport == 'sse' else '/mcp' }}"
