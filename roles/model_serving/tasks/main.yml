@@ -10,6 +10,15 @@
       then run ./ansible-runner.sh models.
   when: not (has_gpu | default(false) | bool)
 
+# OGX itself does not need a GPU — only the vLLM provider does. When inference
+# comes from Bedrock or any OpenAI-compatible endpoint, OGX is perfectly
+# deployable on a GPU-less cluster, so this sits OUTSIDE the has_gpu block below.
+- name: Model serving — external inference configured?
+  ansible.builtin.set_fact:
+    ogx_external_inference: >-
+      {{ (ogx_bedrock_enabled | default(false) | bool)
+         or (ogx_openai_enabled | default(false) | bool) }}
+
 - name: Model serving — run
   when: has_gpu | default(false) | bool
   block:
@@ -24,12 +33,21 @@
     - name: Model serving — resolve storage backend
       ansible.builtin.include_tasks: resolve_storage.yml
 
+    # Kind is Namespace, NOT project.openshift.io/v1 Project. Project is a virtual
+    # view over Namespace and its labels are IMMUTABLE on update, so re-running
+    # against a namespace that already exists — the normal case when
+    # serving_namespace == ogx_namespace and the OGX play created it first — dies
+    # with:
+    #   Project "ai-examples" is invalid: metadata.labels[modelmesh-enabled]:
+    #   Invalid value: "false": field is immutable, try updating the namespace
+    # Namespace takes the same labels/annotations and is patchable, so this stays
+    # idempotent. (openshift.io/display-name lives on the Namespace either way.)
     - name: Model serving — serving namespace
       kubernetes.core.k8s:
         state: present
         definition:
-          apiVersion: project.openshift.io/v1
-          kind: Project
+          apiVersion: v1
+          kind: Namespace
           metadata:
             name: "{{ serving_namespace }}"
             labels:
@@ -78,6 +96,31 @@
             state: present
             definition: "{{ lookup('template', 's3_secret.yaml.j2') | from_yaml_all | list }}"
 
+    # The DSC reports Available before the KServe controller has finished rolling
+    # out, and creating a ServingRuntime in that window dies on:
+    #   failed calling webhook "servingruntime.kserve-webhook-server.validator":
+    #   no endpoints available for service "kserve-webhook-server-service"
+    # Wait for the webhook to actually have endpoints — a Ready DSC is not enough.
+    - name: Model serving — wait for the KServe validating webhook to have endpoints
+      ansible.builtin.command: >-
+        oc get endpoints kserve-webhook-server-service
+        -n {{ rhoai_applications_namespace }}
+        -o jsonpath={.subsets[*].addresses[*].ip}
+      register: _kserve_webhook_ep
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: (_kserve_webhook_ep.stdout | default('') | trim | length) > 0
+
+    - name: Model serving — KServe webhook never became available
+      ansible.builtin.fail:
+        msg: >-
+          The KServe validating webhook has no endpoints after 10 minutes, so any
+          ServingRuntime create would fail. Check:
+          oc get pods -n {{ rhoai_applications_namespace }} | grep kserve-controller
+      when: (_kserve_webhook_ep.stdout | default('') | trim | length) == 0
+
     - name: Model serving — stage + serve each selected model
       ansible.builtin.include_tasks: stage_and_serve.yml
       loop: "{{ selected_model_objs }}"
@@ -88,10 +131,6 @@
     - name: Model serving — enable metrics observability (user-workload monitoring)
       ansible.builtin.include_tasks: enable_metrics.yml
       when: model_serving_enable_metrics | bool
-
-    - name: Model serving — optionally wire the OGX distribution
-      ansible.builtin.include_tasks: ogx_distribution.yml
-      when: ogx_deploy_distribution | bool
 
     - name: Model serving — summary
       ansible.builtin.debug:
@@ -110,3 +149,20 @@
           OGX endpoint: {{ ogx_endpoint }}
           {% endif %}
           =========================================================
+
+- name: Model serving — wire the OGX distribution
+  ansible.builtin.include_tasks: ogx_distribution.yml
+  when:
+    - ogx_deploy_distribution | bool
+    - (has_gpu | default(false) | bool) or (ogx_external_inference | bool)
+
+- name: Model serving — OGX skipped (no GPU and no external inference)
+  ansible.builtin.debug:
+    msg: >-
+      OGX was requested but there is no GPU-served model and no external inference
+      provider. Enable one with -e ogx_bedrock_enabled=true (or
+      -e ogx_openai_enabled=true) to run OGX without a GPU.
+  when:
+    - ogx_deploy_distribution | bool
+    - not (has_gpu | default(false) | bool)
+    - not (ogx_external_inference | bool)

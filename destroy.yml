@@ -14,16 +14,37 @@
         that: force_destroy | default(false) | bool
         fail_msg: "Refusing to destroy without confirmation. Use: ./ansible-runner.sh destroy --destroy"
 
-    - name: Destroy — OGX LlamaStackDistribution + namespace
+    # Remove the OGX server resources BY NAME. We must not delete the namespace
+    # itself when it is shared with the examples (default ogx_namespace is now the
+    # shared `ai-examples` project holding RAG/pipelines/Elyra/MCP) — deleting it
+    # would take everything with it.
+    - name: Destroy — OGX server resources (by name, namespace preserved)
       kubernetes.core.k8s:
         state: absent
         api_version: "{{ item.api }}"
         kind: "{{ item.kind }}"
         name: "{{ item.name }}"
-        namespace: "{{ item.ns | default(omit) }}"
+        namespace: "{{ ogx_namespace }}"
       loop:
-        - { api: "llamastack.io/v1alpha1", kind: "LlamaStackDistribution", name: "rhoai-ogx", ns: "{{ ogx_namespace }}" }
-        - { api: "v1", kind: "Namespace", name: "{{ ogx_namespace }}" }
+        - { api: "llamastack.io/v1alpha1", kind: "LlamaStackDistribution", name: "rhoai-ogx" }
+        - { api: "route.openshift.io/v1", kind: "Route", name: "rhoai-ogx" }
+        - { api: "v1", kind: "ConfigMap", name: "ogx-run-config" }
+        - { api: "networking.k8s.io/v1", kind: "NetworkPolicy", name: "rhoai-ogx-network-policy" }
+        - { api: "networking.k8s.io/v1", kind: "NetworkPolicy", name: "allow-openshift-ingress-to-ogx" }
+      failed_when: false
+
+    # Only delete the namespace when it is a DEDICATED OGX namespace — never when
+    # it's shared with the examples. Opt in with -e ogx_delete_namespace=true for
+    # a truly dedicated ogx_namespace.
+    - name: Destroy — OGX namespace (only if dedicated, opt-in)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: Namespace
+        name: "{{ ogx_namespace }}"
+      when:
+        - ogx_delete_namespace | default(false) | bool
+        - ogx_namespace not in [mcp_examples_namespace | default('ai-examples'), 'ai-examples']
       failed_when: false
 
     - name: Destroy — model serving namespace (removes ISVCs, runtimes, jobs)

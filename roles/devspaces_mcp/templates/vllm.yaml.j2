@@ -1,0 +1,177 @@
+# Plain vLLM: PVC + Deployment + Service. No ServingRuntime, no InferenceService,
+# no KServe controller, no RHOAI operator — just the OpenAI-compatible server that
+# Continue talks to at http://{{ devspaces_mcp_vllm_name }}.{{ devspaces_mcp_namespace }}.svc.cluster.local:{{ devspaces_mcp_vllm_port }}/v1
+{% if (dsmcp_vllm_sc | trim | length) > 0 %}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ devspaces_mcp_vllm_name }}-models
+  namespace: {{ devspaces_mcp_namespace }}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ dsmcp_vllm_sc | trim }}
+  resources:
+    requests:
+      storage: {{ devspaces_mcp_vllm_pvc_size }}
+---
+{% endif %}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ devspaces_mcp_vllm_name }}
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: {{ devspaces_mcp_vllm_name }}
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: a second replica would ask for the same GPUs and
+  # the same RWO PVC, so the new pod would sit Pending forever behind the old one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ devspaces_mcp_vllm_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ devspaces_mcp_vllm_name }}
+    spec:
+      # MUST be false. Kubernetes injects a <SERVICE_NAME>_PORT env var for every
+      # Service in the namespace, so a Service named `vllm` produces
+      #   VLLM_PORT=tcp://172.30.x.x:8000
+      # and vLLM reads its OWN VLLM_PORT as an integer:
+      #   ValueError: invalid literal for int() with base 10: 'tcp://172.30.x.x:8000'
+      # -> EngineCore init fails, CrashLoopBackOff. Observed live on ogx-compact.
+      # KServe never hits this because its Service is named <isvc>-predictor, so
+      # this is specific to the raw-Deployment path. Disabling the links kills the
+      # whole class of collision rather than just renaming around this one.
+      enableServiceLinks: false
+{% if pin_model_to_largest_gpu_node | bool and gpu_node is defined %}
+      nodeSelector:
+        kubernetes.io/hostname: {{ gpu_node }}
+{% endif %}
+      tolerations:
+        - key: {{ dsmcp_accel_resource }}
+          operator: Exists
+          effect: NoSchedule
+{% if devspaces_mcp_vllm_weights_mode == 'modelcar' %}
+      initContainers:
+        # The Red Hat OCI "modelcar" image ships the weights inside its own
+        # filesystem, so this is a registry pull rather than a huggingface.co
+        # download: it works on clusters with no internet egress and reuses the
+        # cluster's global pull secret for registry.redhat.io (no per-namespace
+        # secret needed). The layout is /models in the published images, but the
+        # copy probes a couple of alternatives rather than assuming.
+        - name: modelcar
+          image: {{ modelcar_registry }}/modelcar-{{ dsmcp_vllm_entry.slug }}:{{ modelcar_tag }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              if [ -f /mnt/models/config.json ]; then
+                echo "weights already staged"; exit 0
+              fi
+              if [ -f /models/config.json ]; then SRC=/models
+              elif [ -f /model/config.json ]; then SRC=/model
+              else
+                FOUND=$(find / -maxdepth 5 -name config.json -path '*model*' 2>/dev/null | head -1)
+                [ -n "$FOUND" ] || { echo "no config.json found in the modelcar"; exit 1; }
+                SRC=$(dirname "$FOUND")
+              fi
+              echo "modelcar source: $SRC"
+              mkdir -p /mnt/models
+              cp -aL "$SRC"/. /mnt/models/
+              ls -la /mnt/models
+          volumeMounts:
+            - { name: models, mountPath: /mnt/models }
+          resources:
+            requests: { cpu: "500m", memory: 1Gi }
+            limits:   { cpu: "2",    memory: 4Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+{% endif %}
+      containers:
+        - name: vllm
+          image: {{ dsmcp_vllm_image }}
+          command: [python, -m, vllm.entrypoints.openai.api_server]
+          args:
+            - "--port={{ devspaces_mcp_vllm_port }}"
+{% if devspaces_mcp_vllm_weights_mode == 'modelcar' %}
+            - "--model=/mnt/models"
+{% else %}
+            - "--model={{ dsmcp_vllm_entry.hf_repo }}"
+            - "--download-dir=/mnt/models"
+{% endif %}
+            # Continue sends `model: <this>` — it must match exactly.
+            - "--served-model-name={{ dsmcp_vllm_entry.slug }}"
+            - "--max-model-len={{ devspaces_mcp_vllm_max_model_len }}"
+            - "--gpu-memory-utilization={{ devspaces_mcp_vllm_gpu_memory_utilization }}"
+{% if (gpu_count | default(1) | int) > 1 %}
+            - "--tensor-parallel-size={{ gpu_count }}"
+{% endif %}
+            # WITHOUT THESE TWO Continue's agent mode cannot call MCP tools at
+            # all: vLLM returns the tool call as prose in `content` and Continue
+            # reports "the model did not return a tool call".
+            - "--enable-auto-tool-choice"
+            - "--tool-call-parser={{ dsmcp_vllm_entry.tool_parser }}"
+          env:
+            - { name: HF_HOME, value: /mnt/models/.hf }
+            - { name: VLLM_NO_USAGE_STATS, value: "1" }
+{% if devspaces_mcp_vllm_weights_mode == 'hf' %}
+          envFrom:
+            - secretRef: { name: {{ devspaces_mcp_vllm_name }}-hf-token }
+{% endif %}
+          ports:
+            - { name: http, containerPort: {{ devspaces_mcp_vllm_port }}, protocol: TCP }
+          # vLLM answers /health only once the weights are resident and the engine
+          # is up. A long startupProbe budget beats a huge readiness
+          # initialDelaySeconds — a genuinely dead pod still fails.
+          startupProbe:
+            httpGet: { path: /health, port: {{ devspaces_mcp_vllm_port }} }
+            periodSeconds: 15
+            failureThreshold: {{ (devspaces_mcp_vllm_startup_minutes | int) * 4 }}
+          readinessProbe:
+            httpGet: { path: /health, port: {{ devspaces_mcp_vllm_port }} }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              {{ dsmcp_accel_resource }}: "{{ gpu_count | default(1) }}"
+            limits:
+              cpu: "8"
+              memory: "32Gi"
+              {{ dsmcp_accel_resource }}: "{{ gpu_count | default(1) }}"
+          volumeMounts:
+            - { name: models, mountPath: /mnt/models }
+            - { name: shm,    mountPath: /dev/shm }
+      volumes:
+        - name: models
+{% if (dsmcp_vllm_sc | trim | length) > 0 %}
+          persistentVolumeClaim:
+            claimName: {{ devspaces_mcp_vllm_name }}-models
+{% else %}
+          emptyDir:
+            sizeLimit: {{ devspaces_mcp_vllm_pvc_size }}
+{% endif %}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ devspaces_mcp_vllm_shm_size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ devspaces_mcp_vllm_name }}
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: {{ devspaces_mcp_vllm_name }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ devspaces_mcp_vllm_name }}
+  ports:
+    - { name: http, port: {{ devspaces_mcp_vllm_port }}, targetPort: {{ devspaces_mcp_vllm_port }}, protocol: TCP }

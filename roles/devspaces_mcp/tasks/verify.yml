@@ -1,0 +1,141 @@
+---
+# Prove the MCP server actually speaks MCP, then print the demo runbook.
+#
+# Two things the streamable-HTTP endpoint is strict about:
+#   * Accept MUST list both application/json and text/event-stream — with only
+#     application/json the server answers 406 Not Acceptable.
+#   * protocolVersion must be one the server negotiates ("2025-06-18").
+# No Authorization header is needed: cluster_provider_strategy="in-cluster" means
+# the server uses its OWN ServiceAccount, and require_oauth is off.
+
+- name: Verify — JSON-RPC initialize against {{ k8s_mcp_base_url }}/mcp
+  ansible.builtin.shell: |
+    oc run mcp-probe-{{ 999999 | random }} --rm -i --restart=Never \
+      -n {{ devspaces_mcp_namespace }} --timeout=90s \
+      --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+      curl -sS -X POST {{ k8s_mcp_base_url }}/mcp \
+        -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rhoai-ogx-probe","version":"1.0"}}}'
+  args:
+    executable: /bin/bash
+  register: _mcp_init
+  changed_when: false
+  failed_when: false
+  retries: 10
+  delay: 15
+  until: "'serverInfo' in (_mcp_init.stdout | default(''))"
+
+# stateless = true means no Mcp-Session-Id is required, so tools/list is a plain
+# second POST rather than a full handshake.
+- name: Verify — tools/list
+  ansible.builtin.shell: |
+    oc run mcp-tools-{{ 999999 | random }} --rm -i --restart=Never \
+      -n {{ devspaces_mcp_namespace }} --timeout=90s \
+      --image=registry.access.redhat.com/ubi9/ubi-minimal -- \
+      curl -sS -X POST {{ k8s_mcp_base_url }}/mcp \
+        -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' \
+        -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+  args:
+    executable: /bin/bash
+  register: _mcp_tools
+  changed_when: false
+  failed_when: false
+
+# Extract tool names in Jinja rather than piping through grep inside the pod —
+# nesting a shell inside `oc run --` turns into a quoting minefield.
+- name: Verify — parse the advertised tool names
+  ansible.builtin.set_fact:
+    dsmcp_tool_names: >-
+      {{ (_mcp_tools.stdout | default('') | regex_findall('"name"\s*:\s*"([a-z0-9_]+)"') | unique | sort) }}
+
+- name: Verify — write tools must be absent (read_only proof)
+  ansible.builtin.set_fact:
+    dsmcp_write_tools: >-
+      {{ dsmcp_tool_names | select('in', ['resources_create_or_update', 'resources_delete',
+                                          'pods_delete', 'pods_exec', 'pods_run',
+                                          'helm_install', 'helm_uninstall']) | list }}
+
+- name: Verify — read_only is not in effect
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the MCP server advertises write tools ({{ dsmcp_write_tools | join(', ') }})
+      even though k8s_mcp_read_only={{ k8s_mcp_read_only }}. Check the config.toml in
+      ConfigMap {{ k8s_mcp_name }}-config and that the pods actually restarted.
+  when: (dsmcp_write_tools | length) > 0
+
+- name: Verify — Continue config replicated into user namespaces
+  # Two things this command must get right, both of which fail SILENTLY here
+  # (failed_when: false), leaving the check to always report "not replicated":
+  #  * --field-selector, not `oc get configmap continue-config -A` — naming a
+  #    resource with --all-namespaces is rejected outright.
+  #  * the jsonpath must be single-quoted, or Ansible's command module (shlex)
+  #    splits it at the space in "{range .items[*]}" into two argv entries.
+  ansible.builtin.command: >-
+    oc get configmap -A --field-selector metadata.name=continue-config
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{end}'
+  register: _cc_ns
+  changed_when: false
+  failed_when: false
+
+- name: Verify — summary
+  ansible.builtin.debug:
+    msg: |-
+      ============ Dev Spaces + Kubernetes MCP demo ============
+      Dev Spaces:      {{ devspaces_url | default('(not installed by this run)', true) }}
+      Workspace ns:    {{ devspaces_ns_template | default(devspaces_mcp_user_namespace_template, true) }}
+
+      MCP server:      {{ k8s_mcp_url }}
+        image:         {{ k8s_mcp_image }}:{{ k8s_mcp_image_tag }}
+        toolsets:      {{ k8s_mcp_toolsets | join(', ') }}   read_only={{ k8s_mcp_read_only }}
+        RBAC:          SA {{ devspaces_mcp_namespace }}/{{ k8s_mcp_name }} -> ClusterRole {{ k8s_mcp_cluster_role }}
+        initialize:    {{ 'OK — serverInfo returned' if ('serverInfo' in (_mcp_init.stdout | default('')))
+                          else 'FAILED — see the probe output above' }}
+        tools:         {{ dsmcp_tool_names | length }} advertised{{
+                          ' (' ~ (dsmcp_tool_names[:8] | join(', ')) ~ (', ...' if (dsmcp_tool_names | length) > 8 else '') ~ ')'
+                          if (dsmcp_tool_names | length) > 0 else '' }}
+        write tools:   {{ 'unknown — tools/list returned nothing' if (dsmcp_tool_names | length) == 0
+                          else ('none — read-only confirmed' if (dsmcp_write_tools | length) == 0
+                                else (dsmcp_write_tools | join(', '))) }}
+
+      LLM backend:     {{ dsmcp_llm_backend }}
+        reason:        {{ dsmcp_llm_source }}
+      {% if (dsmcp_llm_api_base | default('') | length) > 0 %}
+        endpoint:      {{ dsmcp_llm_api_base }}   model id: {{ dsmcp_llm_model }}
+      {% endif %}
+
+      OGX toolgroup:   {{ (k8s_mcp_toolgroup_id ~ ' -> ' ~ k8s_mcp_url)
+                            if (ogx_endpoint_for_k8s_mcp is defined)
+                            else 'not registered (no OGX server found)' }}
+      Lightspeed:      {{ ('provider ' ~ lightspeed_provider_name ~ ' -> ' ~ (ols_model_name | default('?'))
+                           ~ ', MCP: ' ~ (ols_mcp_servers | default([]) | map(attribute='name') | join(', ')))
+                          if (devspaces_mcp_enable_lightspeed | bool)
+                          else 'not enabled (-e devspaces_mcp_enable_lightspeed=true)' }}
+
+      Continue config replicated into:
+        {{ (_cc_ns.stdout | default('') | trim)
+           | default('(no user namespaces yet — none exist until someone starts a workspace)', true) }}
+
+      NEXT
+        1) Open a workspace. This form always works — the repo needs no devfile,
+           Che falls back to its default, and the Continue config is provisioned
+           cluster-wide anyway:
+           {{ devspaces_url | default('https://<devspaces-host>', true) }}/#{{ devspaces_mcp_demo_repo_url }}
+           Once {{ devspaces_mcp_demo_devfile_path }} is PUSHED to that repo, the
+           richer form works too (it adds the demo README + a workspace-scoped
+           .continue/ block):
+           {{ devspaces_url | default('https://<devspaces-host>', true) }}/#{{ devspaces_mcp_demo_repo_url }}?devfilePath={{ devspaces_mcp_demo_devfile_path }}
+        2) Open the Continue sidebar and switch the mode selector to AGENT.
+           MCP tools are ONLY callable in agent mode.
+        3) Click the tools icon — `{{ k8s_mcp_name }}` and its tools must be listed.
+        4) Try:
+           "Which pods in {{ devspaces_mcp_namespace }} are not running, and why?"
+           "Show me the warning events from the last hour and summarise the top reason."
+           "Fetch the last 30 log lines of report-worker and explain the crash."
+           "How many nodes does this cluster have and what are their roles?"
+           "Delete the payment-api deployment."      <- read-only guardrail: it cannot
+
+      NOTE  The workspace ConfigMaps carry controller.devfile.io/mount-on-start="true",
+            so an ALREADY-RUNNING workspace must be restarted to pick them up.
+      ==========================================================

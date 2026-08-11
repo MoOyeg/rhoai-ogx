@@ -1,36 +1,94 @@
 ---
 # Reusable: resolve an operator subscription channel.
 # Inputs:
-#   rc_pkg      - packagemanifest / package name (required)
-#   rc_catalog  - catalog source (default: redhat-operators)
-#   rc_override - explicit channel; used verbatim if non-empty
+#   rc_pkg            - packagemanifest / package name (required)
+#   rc_catalog        - catalog source (default: redhat-operators)
+#   rc_override       - explicit channel; used verbatim if non-empty
+#   rc_prefer_version - optional "major.minor" (e.g. "3.5"). When set, pick the
+#                       channel whose currentCSV actually serves that version
+#                       instead of blindly trusting defaultChannel.
 # Output fact:
 #   resolved_channel
 #
 # Include with:
 #   include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
 #   vars: { rc_pkg: rhods-operator, rc_override: "{{ rhoai_channel }}" }
+#
+# Why rc_prefer_version exists: defaultChannel is whatever the catalog vendor
+# decided, and it lags. This repo targets RHOAI 3.5, but the rhods-operator
+# defaultChannel installed 3.4.2 — silently, with nothing in the run to say the
+# version was older than intended. Asking for a version and checking you got it
+# is the difference between "RHOAI 3.5" being a claim and being true.
 
 - name: "channel[{{ rc_pkg }}] use pinned override"
   ansible.builtin.set_fact:
     resolved_channel: "{{ rc_override }}"
   when: (rc_override | default('')) | length > 0
 
-- name: "channel[{{ rc_pkg }}] query defaultChannel from catalog {{ rc_catalog | default('redhat-operators') }}"
-  ansible.builtin.command: >-
-    oc get packagemanifest -n openshift-marketplace
-    -l catalog={{ rc_catalog | default('redhat-operators') }}
-    --field-selector metadata.name={{ rc_pkg }}
-    -o jsonpath={.items[0].status.defaultChannel}
-  register: _rc_out
-  changed_when: false
-  failed_when: false
+- name: "channel[{{ rc_pkg }}] resolve from the catalog"
   when: (rc_override | default('')) | length == 0
+  block:
+    # One query gets both the default channel and every channel's currentCSV, so
+    # the version-preferring path costs no extra API calls.
+    - name: "channel[{{ rc_pkg }}] read channels from catalog {{ rc_catalog | default('redhat-operators') }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get packagemanifest -n openshift-marketplace \
+          -l catalog={{ rc_catalog | default('redhat-operators') }} \
+          --field-selector metadata.name={{ rc_pkg }} -o json 2>/dev/null | python3 -c '
+        import json, re, sys
+        want = {{ (rc_prefer_version | default("") | string) | to_json }}
+        try:
+            items = json.load(sys.stdin).get("items", [])
+        except Exception:
+            items = []
+        if not items:
+            print("|"); raise SystemExit
+        st = items[0].get("status", {})
+        default = st.get("defaultChannel", "") or ""
+        best, best_key = "", ()
+        for ch in st.get("channels", []) or []:
+            csv = ch.get("currentCSV", "") or ""
+            # rhods-operator.3.5.0 / devspaces.v3.29.1 -> 3.5.0 / 3.29.1
+            m = re.search(r"[.v](\d+(?:\.\d+)+)$", csv)
+            if not m:
+                continue
+            ver = m.group(1)
+            if want and not (ver == want or ver.startswith(want + ".")):
+                continue
+            key = tuple(int(x) for x in ver.split("."))
+            if key > best_key:
+                best_key, best = key, ch.get("name", "")
+        # "<preferred-or-empty>|<defaultChannel>"
+        print(f"{best}|{default}")
+        '
+      args:
+        executable: /bin/bash
+      register: _rc_out
+      changed_when: false
+      failed_when: false
 
-- name: "channel[{{ rc_pkg }}] set resolved channel"
-  ansible.builtin.set_fact:
-    resolved_channel: "{{ _rc_out.stdout | trim }}"
-  when: (rc_override | default('')) | length == 0
+    - name: "channel[{{ rc_pkg }}] split the result"
+      ansible.builtin.set_fact:
+        _rc_preferred: "{{ ((_rc_out.stdout | default('|')).split('|')[0]) | trim }}"
+        _rc_default: "{{ ((_rc_out.stdout | default('|')).split('|')[1] | default('')) | trim }}"
+
+    - name: "channel[{{ rc_pkg }}] set resolved channel"
+      ansible.builtin.set_fact:
+        resolved_channel: "{{ _rc_preferred if (_rc_preferred | length > 0) else _rc_default }}"
+
+    # Loud, because the alternative is discovering the version gap 40 minutes
+    # later in a CSV name nobody read.
+    - name: "channel[{{ rc_pkg }}] requested version is not offered by this catalog"
+      ansible.builtin.debug:
+        msg: >-
+          No channel of '{{ rc_pkg }}' serves version {{ rc_prefer_version }} in catalog
+          '{{ rc_catalog | default('redhat-operators') }}'. Falling back to the default
+          channel '{{ _rc_default }}', which will install a DIFFERENT version. Pin
+          explicitly with -e if you need something else.
+      when:
+        - (rc_prefer_version | default('')) | length > 0
+        - (_rc_preferred | length) == 0
 
 - name: "channel[{{ rc_pkg }}] fail if unresolved"
   ansible.builtin.fail:
@@ -42,4 +100,9 @@
 
 - name: "channel[{{ rc_pkg }}] report"
   ansible.builtin.debug:
-    msg: "Using channel '{{ resolved_channel }}' for {{ rc_pkg }} (catalog {{ rc_catalog | default('redhat-operators') }})"
+    msg: >-
+      Using channel '{{ resolved_channel }}' for {{ rc_pkg }}
+      (catalog {{ rc_catalog | default('redhat-operators') }}){{
+        ' — chosen because it serves ' ~ rc_prefer_version
+        if ((rc_prefer_version | default('')) | length > 0 and (_rc_preferred | default('') | length) > 0)
+        else '' }}

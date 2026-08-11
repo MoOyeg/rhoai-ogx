@@ -5,6 +5,13 @@ kubeconfig.*
 .env
 secret.sh
 *-creds.yaml
+pull-secret.json
+
+# Cluster install assets written by hack/aws-compact-gpu — install-config, the
+# admin kubeconfig, the kubeadmin password, a copy of the pull secret, and the
+# metadata.json that 'destroy' needs. Never commit any of it.
+/hack/aws-compact-gpu/clusters/
+
 
 # Ansible
 *.retry

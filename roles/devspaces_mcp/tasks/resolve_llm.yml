@@ -1,0 +1,293 @@
+---
+# MCP gives the agent TOOLS, not a model. This resolves one, RHOAI-free.
+#
+# mode=auto ladder:
+#   (a) GPU nodes with enough allocatable VRAM -> a PLAIN vLLM Deployment
+#   (b) else a Ready InferenceService anywhere in the cluster -> reuse it
+#   (c) else a user-supplied OpenAI-compatible endpoint
+#
+# Output facts, consumed by vllm.yml and continue_config.yaml.j2:
+#   dsmcp_llm_backend   vllm | rhoai | openai_compatible | none
+#   dsmcp_llm_provider  the Continue `provider:` string
+#   dsmcp_llm_api_base  OpenAI-compatible base URL (vllm / rhoai / openai_compatible)
+#   dsmcp_llm_model     the Continue `model:` value
+#   dsmcp_llm_source    one-line human explanation for the summary block
+
+- name: LLM — start unresolved
+  ansible.builtin.set_fact:
+    dsmcp_llm_backend: ""
+    dsmcp_llm_provider: ""
+    dsmcp_llm_api_base: ""
+    dsmcp_llm_model: ""
+    dsmcp_llm_source: ""
+
+# --- optional: make GPUs allocatable first ----------------------------------
+# nfd and gpu_operator are NOT RHOAI-coupled — they install Node Feature
+# Discovery and the NVIDIA GPU operator from certified-operators only.
+- name: LLM — install the (RHOAI-free) NFD + NVIDIA GPU operator stack
+  ansible.builtin.include_role:
+    name: "{{ gpu_stack_role }}"
+  loop: [nfd, gpu_operator]
+  loop_control:
+    loop_var: gpu_stack_role
+  when:
+    - devspaces_mcp_install_gpu_stack | bool
+    - devspaces_mcp_llm_mode in ['auto', 'vllm']
+
+# --- (a) GPU detection — reuse gpu_scan, don't re-invent ---------------------
+# gpu_scan sets: has_gpu, gpu_node, gpu_vendor, gpu_model, gpu_mem_mib,
+# gpu_count, weights_budget_gib (= VRAM x gpu_weights_budget_fraction x count).
+- name: LLM — scan the cluster for GPUs
+  ansible.builtin.include_role:
+    name: gpu_scan
+  when:
+    - devspaces_mcp_llm_mode in ['auto', 'vllm']
+    - has_gpu is not defined
+
+# Existence is not enough: the accelerators on the chosen node may already be
+# spoken for — typically by an RHOAI InferenceService, which pins to the same
+# highest-VRAM node gpu_scan selects. Deploying a second vLLM there would sit
+# Pending forever and the demo would silently have no LLM, so count what is
+# actually requested and fall through to branch (b) when the GPUs are taken.
+- name: LLM — how many GPUs on {{ gpu_node | default('the selected node') }} are already requested?
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get pods -A --field-selector spec.nodeName={{ gpu_node | default('') | quote }} -o json 2>/dev/null | python3 -c '
+    import json, sys
+    try:
+        items = json.load(sys.stdin).get("items", [])
+    except Exception:
+        print(0); raise SystemExit
+    used = 0
+    for p in items:
+        if (p.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
+            continue
+        spec = p.get("spec") or {}
+        for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+            res = ((c.get("resources") or {}).get("requests") or {})
+            for key in ("nvidia.com/gpu", "amd.com/gpu"):
+                try:
+                    used += int(res.get(key, 0))
+                except (TypeError, ValueError):
+                    pass
+    print(used)
+    '
+  args:
+    executable: /bin/bash
+  register: _gpu_used
+  changed_when: false
+  failed_when: false
+  when:
+    - has_gpu | default(false) | bool
+    - gpu_node is defined
+
+- name: LLM — is the GPU branch viable?
+  ansible.builtin.set_fact:
+    dsmcp_gpu_used: "{{ (_gpu_used.stdout | default('0') | trim | int) if (_gpu_used is defined) else 0 }}"
+    dsmcp_gpu_viable: >-
+      {{ (has_gpu | default(false) | bool)
+         and ((weights_budget_gib | default(0) | int) > 0)
+         and (((gpu_mem_mib | default(0) | int) * (gpu_count | default(1) | int) / 1024)
+              >= (devspaces_mcp_vllm_min_vram_gib | int))
+         and ((gpu_count | default(1) | int)
+              - ((_gpu_used.stdout | default('0') | trim | int) if (_gpu_used is defined) else 0) > 0) }}
+
+- name: LLM — the GPUs are already allocated
+  ansible.builtin.debug:
+    msg: >-
+      All {{ gpu_count }} accelerator(s) on {{ gpu_node }} are already requested by
+      running pods (most likely an RHOAI InferenceService). Falling through to reuse an
+      existing model endpoint instead of deploying a second vLLM that could never be
+      scheduled. Force a new one with -e devspaces_mcp_llm_mode=vllm once a GPU frees up.
+  when:
+    - has_gpu | default(false) | bool
+    - not (dsmcp_gpu_viable | bool)
+    - (dsmcp_gpu_used | int) > 0
+
+- name: LLM — auto-fit a catalog model to the GPU's weights budget
+  when:
+    - dsmcp_gpu_viable | bool
+    - (devspaces_mcp_vllm_model_hf_repo | length) == 0
+  block:
+    - name: LLM — catalog entries that fit the budget
+      ansible.builtin.set_fact:
+        dsmcp_fitting: "{{ model_catalog | selectattr('weights_gib', 'le', (weights_budget_gib | int)) | list }}"
+
+    # The catalog is ordered ascending by weights, so the last fitting entry is
+    # the largest one that fits. Nothing fits -> the guaranteed 8B fallback.
+    - name: LLM — pick the largest that fits (else the guaranteed fallback)
+      ansible.builtin.set_fact:
+        dsmcp_vllm_entry: >-
+          {{ dsmcp_fitting[-1] if (dsmcp_fitting | length > 0)
+             else {'weights_gib': 9, 'hf_repo': model_fallback_hf_repo,
+                   'slug': model_fallback_slug, 'tool_parser': 'llama3_json'} }}
+
+# An explicit repo that is NOT in model_catalog has no known tool_parser. vLLM
+# needs one that matches the model's chat template or Continue's agent mode gets
+# prose instead of tool_calls — so default to llama3_json and say so loudly.
+- name: LLM — use the explicitly requested model
+  when: (devspaces_mcp_vllm_model_hf_repo | length) > 0
+  block:
+    - name: LLM — look the requested repo up in the catalog
+      ansible.builtin.set_fact:
+        dsmcp_catalog_hit: >-
+          {{ model_catalog | selectattr('hf_repo', 'equalto', devspaces_mcp_vllm_model_hf_repo) | list }}
+
+    - name: LLM — resolve the requested model entry
+      ansible.builtin.set_fact:
+        dsmcp_vllm_entry: >-
+          {{ dsmcp_catalog_hit[0] if (dsmcp_catalog_hit | length > 0)
+             else {'weights_gib': 0,
+                   'hf_repo': devspaces_mcp_vllm_model_hf_repo,
+                   'slug': (devspaces_mcp_vllm_model_hf_repo.split('/')[-1] | lower | regex_replace('[._]', '-'))[:63],
+                   'tool_parser': 'llama3_json'} }}
+
+    - name: LLM — warn about the assumed tool parser
+      ansible.builtin.debug:
+        msg: >-
+          '{{ devspaces_mcp_vllm_model_hf_repo }}' is not in model_catalog, so the vLLM
+          --tool-call-parser defaults to llama3_json. If this is a Qwen/DeepSeek-Distill
+          model it needs `hermes` instead, or Continue's agent mode will never see a tool
+          call. Add the model to model_catalog in inventory/group_vars/all.yml.
+      when: dsmcp_catalog_hit | length == 0
+
+- name: LLM — take branch (a) — plain vLLM on the largest GPU
+  ansible.builtin.set_fact:
+    dsmcp_llm_backend: "vllm"
+    dsmcp_llm_provider: "vllm"
+    dsmcp_llm_api_base: >-
+      http://{{ devspaces_mcp_vllm_name }}.{{ devspaces_mcp_namespace }}.svc.cluster.local:{{ devspaces_mcp_vllm_port }}/v1
+    dsmcp_llm_model: "{{ dsmcp_vllm_entry.slug }}"
+    dsmcp_llm_source: >-
+      plain vLLM Deployment on {{ gpu_model }}
+      ({{ gpu_count }}x{{ (gpu_mem_mib | int / 1024) | round(1) }} GiB, node {{ gpu_node }})
+      — no KServe, no RHOAI
+  when:
+    - devspaces_mcp_llm_mode in ['auto', 'vllm']
+    - dsmcp_gpu_viable | bool
+
+- name: LLM — mode=vllm was forced but no usable GPU exists
+  ansible.builtin.fail:
+    msg: >-
+      devspaces_mcp_llm_mode=vllm, but no node advertises at least
+      {{ devspaces_mcp_vllm_min_vram_gib }} GiB of allocatable accelerator VRAM
+      (has_gpu={{ has_gpu | default(false) }}, budget={{ weights_budget_gib | default(0) }} GiB).
+      Either add GPUs and re-run with -e devspaces_mcp_install_gpu_stack=true, or pick
+      another backend with -e devspaces_mcp_llm_mode=openai_compatible.
+  when:
+    - devspaces_mcp_llm_mode == 'vllm'
+    - not (dsmcp_gpu_viable | bool)
+
+# --- (b) reuse an InferenceService that already exists -----------------------
+- name: LLM — RHOAI / KServe branch
+  when:
+    - dsmcp_llm_backend | length == 0
+    - devspaces_mcp_llm_mode in ['auto', 'rhoai']
+  block:
+    # Cheap gate: on a cluster without KServe the CRD simply is not registered,
+    # and `oc get inferenceservice -A` would print a confusing error instead.
+    - name: LLM — is the InferenceService CRD registered?
+      ansible.builtin.command: oc get crd inferenceservices.serving.kserve.io
+      register: _isvc_crd
+      changed_when: false
+      failed_when: false
+
+    - name: LLM — find the first Ready InferenceService (any namespace)
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get inferenceservice -A -o json 2>/dev/null | python3 -c '
+        import json, sys
+        try:
+            items = json.load(sys.stdin).get("items", [])
+        except Exception:
+            items = []
+        for i in items:
+            st = i.get("status") or {}
+            conds = st.get("conditions") or []
+            if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+                continue
+            md = i["metadata"]
+            url = ((st.get("components") or {}).get("predictor") or {}).get("url") or st.get("url") or ""
+            print("%s|%s|%s" % (md["namespace"], md["name"], url))
+            break
+        '
+      args:
+        executable: /bin/bash
+      register: _rhoai_isvc
+      changed_when: false
+      failed_when: false
+      when: _isvc_crd.rc == 0
+
+    - name: LLM — take branch (b) — reuse the existing predictor
+      ansible.builtin.set_fact:
+        dsmcp_llm_backend: "rhoai"
+        # The predictor speaks the vLLM OpenAI API, same as branch (a).
+        dsmcp_llm_provider: "vllm"
+        # Built rather than taken from status.url: this repo pins KServe to
+        # RawDeployment, whose internal predictor DNS is stable and reachable
+        # from a workspace pod. status.url is the external/Knative form on some
+        # clusters and would not resolve in-cluster.
+        dsmcp_llm_api_base: "http://{{ _p[1] }}-predictor.{{ _p[0] }}.svc.cluster.local:8080/v1"
+        # The runtime runs with --served-model-name={{ '{{' }}.Name{{ '}}' }},
+        # so the model id equals the InferenceService name.
+        dsmcp_llm_model: "{{ _p[1] }}"
+        dsmcp_llm_source: "existing InferenceService {{ _p[0] }}/{{ _p[1] }} (status.url={{ _p[2] | default('n/a') }})"
+      vars:
+        _p: "{{ (_rhoai_isvc.stdout | default('') | trim).split('|') }}"
+      when:
+        - _isvc_crd.rc == 0
+        - ((_rhoai_isvc.stdout | default('') | trim) | length) > 0
+
+    - name: LLM — mode=rhoai was forced but nothing is Ready
+      ansible.builtin.fail:
+        msg: >-
+          devspaces_mcp_llm_mode=rhoai, but no Ready InferenceService was found
+          ({{ 'the InferenceService CRD is not registered on this cluster'
+              if _isvc_crd.rc != 0 else 'CRD present, 0 Ready' }}).
+      when:
+        - devspaces_mcp_llm_mode == 'rhoai'
+        - dsmcp_llm_backend | length == 0
+
+# --- (c) any OpenAI-compatible endpoint -------------------------------------
+- name: LLM — take branch (c) — user-supplied OpenAI-compatible endpoint
+  ansible.builtin.set_fact:
+    dsmcp_llm_backend: "openai_compatible"
+    dsmcp_llm_provider: "openai"
+    dsmcp_llm_api_base: "{{ devspaces_mcp_openai_base_url }}"
+    dsmcp_llm_model: "{{ devspaces_mcp_openai_model }}"
+    dsmcp_llm_source: "user-supplied OpenAI-compatible endpoint {{ devspaces_mcp_openai_base_url }}"
+  when:
+    - dsmcp_llm_backend | length == 0
+    - devspaces_mcp_llm_mode in ['auto', 'openai_compatible']
+    - (devspaces_mcp_openai_base_url | length) > 0
+    - (devspaces_mcp_openai_model | length) > 0
+
+- name: LLM — mode=openai_compatible was forced but the endpoint is incomplete
+  ansible.builtin.fail:
+    msg: >-
+      devspaces_mcp_llm_mode=openai_compatible needs both
+      -e devspaces_mcp_openai_base_url=https://.../v1 and -e devspaces_mcp_openai_model=<id>.
+  when:
+    - devspaces_mcp_llm_mode == 'openai_compatible'
+    - dsmcp_llm_backend | length == 0
+
+# Not fatal: the MCP server is still worth deploying and inspecting. Continue
+# just has no model until someone supplies one.
+- name: LLM — nothing resolved
+  ansible.builtin.set_fact:
+    dsmcp_llm_backend: "none"
+    dsmcp_llm_source: >-
+      no LLM resolved — the MCP server is deployed, but Continue has no model.
+      Re-run with -e devspaces_mcp_llm_mode=openai_compatible
+      (plus devspaces_mcp_openai_base_url + devspaces_mcp_openai_model).
+  when: dsmcp_llm_backend | length == 0
+
+- name: LLM — resolution
+  ansible.builtin.debug:
+    msg:
+      - "LLM backend: {{ dsmcp_llm_backend }}"
+      - "Reason:      {{ dsmcp_llm_source }}"
+      - >-
+        Continue:    provider={{ dsmcp_llm_provider | default('-', true) }}
+        model={{ dsmcp_llm_model | default('-', true) }}
+        apiBase={{ dsmcp_llm_api_base | default('-', true) }}

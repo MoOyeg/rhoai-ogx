@@ -11,12 +11,17 @@
 # --- OpenShift / connection -------------------------------------------------
 # The container is launched with KUBECONFIG mounted + exported by ansible-runner.sh.
 # openshift_version only controls which `oc` client the image ships (build arg).
-openshift_version: "4.19"
+openshift_version: "4.22"
 
 # --- Operator subscription channels ----------------------------------------
 # Leave empty ("") to auto-resolve the package's defaultChannel from the live
 # cluster catalog (packagemanifest), filtered to the correct catalog source.
 # Pin a value here only if you need a specific channel.
+# Target RHOAI minor version. Channel resolution picks the channel that actually
+# serves this version rather than trusting the catalog's defaultChannel, which
+# lags — it installed 3.4.2 when this repo targets 3.5. Set "" to accept whatever
+# defaultChannel offers. An explicit rhoai_channel always wins over both.
+rhoai_version: "3.5"
 rhoai_channel: ""            # rhods-operator      (source: redhat-operators)
 nfd_channel: ""              # nfd                 (source: redhat-operators)
 gpu_operator_channel: ""     # gpu-operator-certified (source: certified-operators)
@@ -73,9 +78,25 @@ rhoai_feature_catalog:
     default: true
     description: "Model Catalog (AI hub) — browse curated models to deploy (needs modelregistry)"
   ogx:
-    components: [llamastackoperator]
+    # ORDERED preference. RHOAI 3.5 renamed the component to `ogx` (which ships
+    # the ogx-k8s-operator and the OGXServer CRD) but still exposes the legacy
+    # `llamastackoperator` key, so both resolve on that CRD — list the new one
+    # first or you silently get the old LlamaStackDistribution-only operator.
+    components: [ogx, llamastackoperator]
     default: true
     description: "OGX / Llama Stack API server + Gen AI Playground"
+  mlflow:
+    components: [mlflowoperator]
+    default: false
+    description: "MLflow — experiment tracking + GenAI tracing (consumes OGX OTLP traces)"
+  ogx_tracing:
+    # No DSC component of its own: it wires the OGX server's OpenTelemetry export
+    # at MLflow's OTLP /v1/traces endpoint. Needs both `ogx` (the server that
+    # emits) and `mlflow` (the backend that ingests) — see
+    # rhoai_features_requiring_mlflow / _ogx below.
+    components: []
+    default: false
+    description: "OGX -> MLflow tracing (OTLP traces from the OGX server into MLflow)"
   feature_store:
     components: [feastoperator]
     default: false
@@ -128,6 +149,11 @@ rhoai_feature_catalog:
 # Selecting any of these auto-forces the `model_serving` feature on.
 rhoai_features_requiring_kserve: [ogx, nim, multimodel_serving]
 
+# OGX -> MLflow tracing needs the emitter and the collector-of-record, so
+# selecting it auto-forces both, the same way ogx auto-forces kserve.
+rhoai_features_requiring_mlflow: [ogx_tracing]
+rhoai_features_requiring_ogx: [ogx_tracing]
+
 # TrustyAI (bias/drift/explainability) and the Grafana AI dashboards read metrics
 # from OpenShift user-workload monitoring, so selecting any of these auto-forces
 # the `user_workload_monitoring` feature on (enabled via tasks/enable_uwm.yml).
@@ -156,12 +182,174 @@ ogx_enable_playground: true
 # this flow. (The Gen AI Playground activated by the `ogx` feature is the in-
 # dashboard experience; this server is the externally-callable API.)
 ogx_deploy_distribution: true
-ogx_namespace: "ogx"
-# Enable RAG in the OGX server: adds the Docling file-processor (document
-# ingestion) + an in-process sentence-transformers embedding model
-# (all-MiniLM-L6-v2) alongside inline FAISS, and registers a default vector
-# store. OFF by default to keep startup lean; enable for the RAG example.
-ogx_enable_rag: false
+# Home for the standalone OGX server. Shared with the RAG + pipeline examples so
+# the Gen AI Playground (which lists LlamaStackDistributions per-project) offers a
+# single "AI examples" project holding the server, its model and the examples.
+ogx_namespace: "ai-examples"
+# The Gen AI Playground (dashboard genAiStudio) lists LlamaStackDistributions
+# per-project via the gen-ai BFF's GetOGXServers, which filters on the label
+# opendatahub.io/dashboard: "true" set on BOTH the LSD object and its namespace
+# (a dashboard project). We set both; this is the display name the picker shows.
+ogx_playground_display_name: "OGX Playground"
+# Embedding model the OGX server registers for vector stores / RAG. It is loaded
+# lazily (first use) by the inline sentence-transformers provider, so it doesn't
+# slow startup, and is ALWAYS registered — the Gen AI playground's "Create vector
+# store" hardcodes this exact model id and 768-dim (see the gen-ai BFF's
+# DefaultEmbeddingModel); a mismatch yields "Model '<id>' not found". The
+# registered identifier is "{{ ogx_embedding_provider_id }}/{{ ogx_embedding_model_id }}".
+ogx_embedding_provider_id: "sentence-transformers"
+ogx_embedding_model_id: "ibm-granite/granite-embedding-125m-english"
+ogx_embedding_dimension: 768
+# Add an inline Milvus Lite vector DB to the OGX server (alongside FAISS) and
+# register it as `ogx_milvus_vector_db_id`. Red Hat AI's AutoRAG example (the
+# Documents RAG Optimization Pipeline) expects a Milvus-backed Llama-stack RAG
+# server, so this is ON by default now that AutoRAG is the RAG example. FAISS +
+# the embedding model above stay registered for the Gen AI playground.
+# OGX server API. RHOAI 3.5's llamastackoperator ships OGXServer
+# (ogx.io/v1beta1), which supersedes LlamaStackDistribution: typed providers and
+# typed model registration replace the raw run.yaml userConfig ConfigMap, and
+# spec.network.externalAccess / spec.network.policy replace the Route and
+# NetworkPolicy this role used to create by hand.
+#   auto (default) -> OGXServer when ogxservers.ogx.io is registered, else legacy
+#   ogxserver      -> force the new API (fails if the CRD is absent)
+#   llamastackdistribution -> force the legacy API
+ogx_api: "auto"
+ogx_server_name: "rhoai-ogx"
+# OGXServer validates spec.distribution.name against its own registry — only
+# `rh` and `rh-dev` are accepted (the legacy CR/upstream name `starter` is not).
+ogx_distribution_name_ogxserver: "rh"
+# Supply spec.baseConfig from a ConfigMap rather than letting the operator read
+# OCI labels off the distribution image. Required on 3.5.0-ea.2, where that fetch
+# fails with HTTP 401 (the reconciler has only its SA dockercfg, not the cluster
+# pull secret). Set false once the operator can authenticate to registry.redhat.io.
+ogx_use_base_config: true
+ogx_base_config_cm: "ogx-base-config"
+# Full-config mode: supply the ENTIRE run config via spec.overrideConfig instead
+# of the typed spec.providers/resources. Required for anything the typed spec
+# cannot express — `vector_stores` defaults, `registered_resources.tool_groups`
+# (MCP servers), and an embedding model's `embedding_dimension`. Without it the
+# Gen AI playground's vector store fails with "Model 'None' not found" and MCP
+# servers cannot be attached at all, because newer OGX builds serve connectors
+# read-only and POST /v1/toolgroups 404s. Mutually exclusive with baseConfig.
+ogx_use_override_config: true
+ogx_override_config_cm: "ogx-override-config"
+# MCP servers to attach as OGX toolgroups, e.g.
+#   [{id: "mcp::kubernetes", uri: "http://kubernetes-mcp-server.devspaces-mcp.svc.cluster.local:8080/mcp"}]
+ogx_mcp_toolgroups: []
+ogx_server_port: 8321                # OGXServer's own default
+ogx_external_access: true            # spec.network.externalAccess -> the Route
+ogx_external_hostname: ""            # "" -> operator-generated host
+ogx_storage_size: "10Gi"             # spec.workload.storage (operator default)
+ogx_replicas: 1
+ogx_monitoring_enabled: true         # spec.monitoring -> metrics port
+ogx_vllm_max_tokens: 8192
+ogx_inference_provider_id: "vllm-inference"
+ogx_vector_provider_id: "faiss"
+# Declare the MCP provider so toolgroups can bind to it. The provider itself
+# carries no endpoint — individual MCP servers are still registered per-toolgroup.
+ogx_register_mcp_provider: true
+
+# --- OGX telemetry -> MLflow (or any OTLP backend) ---------------------------
+# OGX is OpenTelemetry-native (src/ogx/telemetry). Two independent paths:
+#   METRICS: exported the moment OTEL_EXPORTER_OTLP_ENDPOINT is set, plus a
+#            Prometheus scrape server. No wrapper needed.
+#   TRACES:  come from OTel AUTO-instrumentation, which requires the process to
+#            be launched under `opentelemetry-instrument`. That only works if the
+#            distribution image ships opentelemetry-distro +
+#            opentelemetry-exporter-otlp — hence ogx_workload_command below is
+#            empty by default rather than silently breaking startup.
+#
+# MLflow >= 3.10 ingests OTLP traces at /v1/traces and routes them to an
+# experiment via the x-mlflow-experiment-id header, so OGX can export straight to
+# it — no collector required:
+#   -e ogx_telemetry_enabled=true \
+#   -e ogx_otlp_endpoint=http://mlflow.<ns>.svc.cluster.local:5000 \
+#   -e ogx_otlp_headers=x-mlflow-experiment-id=1
+# Put an OTel Collector in between instead if you want fan-out (Jaeger/Tempo as
+# well as MLflow) or batching.
+ogx_telemetry_enabled: false
+ogx_otlp_endpoint: ""                # base URL; the OTLP exporter appends /v1/traces
+ogx_otlp_protocol: "http/protobuf"
+ogx_otlp_headers: ""                 # e.g. "x-mlflow-experiment-id=1"
+ogx_telemetry_service_name: "ogx-server"
+ogx_metrics_port: 9464               # OGX_METRICS_PORT / spec.monitoring.metricsPort
+# Opt-in trace wrapper, e.g.
+#   ogx_workload_command=["opentelemetry-instrument"]
+#   ogx_workload_args=["--traces_exporter","otlp","--metrics_exporter","otlp","--","ogx","run","starter"]
+ogx_workload_command: []
+ogx_workload_args: []
+
+# MLflow auto-wiring for the `ogx_tracing` feature.
+#   auto  -> discover an MLflow tracking Service and export to it if found
+#   false -> never touch telemetry (explicit ogx_otlp_endpoint still honoured)
+# An explicit ogx_telemetry_enabled=true short-circuits discovery entirely.
+ogx_mlflow_tracing: "auto"
+ogx_mlflow_service_names: ["mlflow", "mlflow-server", "mlflow-tracking"]
+# Names that contain "mlflow" but are NOT a tracking server — the operator's own
+# controller-manager/metrics/webhook Services. Matching one of these would wire
+# OGX's traces to a dead port that still looks configured.
+ogx_mlflow_service_exclude: ["controller-manager", "-operator", "metrics", "webhook"]
+ogx_mlflow_experiment: "ogx"          # created if absent
+ogx_mlflow_experiment_id_fallback: "0"  # MLflow's Default experiment
+
+# --- OGX inference backends ---------------------------------------------------
+# OGXServer types inference providers, so vLLM and Bedrock can be declared side
+# by side and OGX routes per model (spec.resources.models[].provider).
+ogx_enable_vllm_provider: true       # the in-cluster KServe predictor
+# Amazon Bedrock as an inference backend. Three credential styles, in the order
+# the template prefers them:
+#   1. ogx_bedrock_role_arn      -> STS web identity (IRSA). No static keys; best
+#                                   on an AWS cluster. The role's trust policy
+#                                   must accept this cluster's OIDC provider.
+#   2. ogx_bedrock_api_key_secret-> a Bedrock API key (an IAM service-specific
+#                                   credential for bedrock.amazonaws.com).
+#   3. ogx_bedrock_secret        -> a plain access key pair (+ optional session
+#                                   token for STS).
+# Every one is a SecretKeyRef — no credential is ever written into the CR.
+ogx_bedrock_enabled: false
+ogx_bedrock_provider_id: "bedrock-inference"
+ogx_bedrock_region: "us-east-1"
+# NOTE the id namespace. llama-stack'"'"'s remote::bedrock talks to Bedrock'"'"'s
+# OpenAI-compatible surface (bedrock-mantle), NOT the native Converse API, so the
+# ids are the mantle ones (`qwen.qwen3-32b`, `openai.gpt-oss-120b`) — not the
+# cross-region inference profiles (`us.anthropic.claude-sonnet-4-6`) that Converse
+# uses. Passing a profile id here yields "model does not exist". List them with:
+#   curl -H "Authorization: Bearer $KEY" https://bedrock-mantle.<region>.api.aws/v1/models
+# Not every listed model supports /v1/chat/completions — Anthropic ids currently
+# return "does not support the /v1/chat/completions API".
+ogx_bedrock_models: []               # e.g. ["qwen.qwen3-32b"]
+ogx_bedrock_allowed_models: []       # optional allow-list enforced by the provider
+# (1) IRSA
+ogx_bedrock_role_arn: ""
+ogx_bedrock_web_identity_token_file: "/var/run/secrets/openshift/serviceaccount/token"
+ogx_bedrock_role_session_name: "ogx"
+# (2) Bedrock API key
+ogx_bedrock_api_key_secret: ""
+ogx_bedrock_api_key_field: "api-key"
+# (3) access key pair — the Secret must already exist in ogx_namespace
+ogx_bedrock_secret: "ogx-bedrock-credentials"
+ogx_bedrock_access_key_field: "aws_access_key_id"
+ogx_bedrock_secret_key_field: "aws_secret_access_key"
+ogx_bedrock_session_token: false
+ogx_bedrock_session_token_field: "aws_session_token"
+
+# Any OpenAI-compatible endpoint. This is the SIMPLEST way to consume Bedrock in
+# a DIFFERENT AWS account: Bedrock speaks OpenAI at
+#   https://bedrock-runtime.<region>.amazonaws.com/v1     (SigV4 or API key)
+#   https://bedrock-mantle.<region>.api.aws/v1            (AWS-recommended)
+# with a Bedrock API key as a bearer token — no SigV4 signing, no cross-account
+# IAM role, no AWS SDK in the OGX pod. Create the Secret in ogx_namespace first:
+#   oc create secret generic ogx-openai-key -n <ns> --from-literal=api-key=<key>
+ogx_openai_enabled: false
+ogx_openai_provider_id: "openai-compatible"
+ogx_openai_endpoint: ""              # e.g. https://bedrock-runtime.us-east-1.amazonaws.com/v1
+ogx_openai_secret: "ogx-openai-key"
+ogx_openai_secret_field: "api-key"
+ogx_openai_models: []                # e.g. ["us.anthropic.claude-sonnet-4-6"]
+ogx_openai_allowed_models: []
+
+ogx_enable_rag: true
+ogx_milvus_vector_db_id: "ls_milvus"
 
 # --- MCP examples (mcp-examples command) -------------------------------------
 # Deploy a reference MCP server + enable it for the OpenShift AI MCP catalog and
@@ -178,6 +366,43 @@ mcp_catalog_configmap_name: "mcp-examples-catalog-sources"
 mcp_toolgroup_id: "mcp::everything"
 mcp_register_image: "registry.access.redhat.com/ubi9/python-311"
 register_mcp_with_ogx: true
+
+# --- AutoRAG example (autorag command) ---------------------------------------
+# Red Hat AI's Documents RAG Optimization Pipeline (IBM ai4rag) run against the
+# OGX Llama-stack RAG server. See examples/autorag/. Needs: a Ready OGX server
+# (./ansible-runner.sh ogx — with the inline Milvus vector DB, ogx_enable_rag),
+# a Ready pipeline server (DSPA), and an S3 (Noobaa) data connection.
+autorag_namespace: "{{ ogx_namespace }}"          # shared with OGX + examples
+autorag_dspa_name: "dspa"                          # DataSciencePipelinesApplication name
+autorag_s3_connection: "aws-connection-example-s3" # S3 data + results connection
+# Llama-stack connection the pipeline reads (llama_stack_secret_name)
+autorag_llama_stack_secret: "llama-stack-connection"
+autorag_llama_stack_url: "http://rhoai-ogx-service.{{ autorag_namespace }}.svc.cluster.local:8321"
+autorag_llama_stack_api_key: "none"                # our OGX server runs without authN
+autorag_vector_io_provider: "milvus"               # the inline Milvus vector_io provider_id on OGX
+# Sample data (Red Hat Summit 2026 schedule + benchmark) → S3 under this prefix
+autorag_data_prefix: "autorag"
+autorag_upload_job: "autorag-upload-sample-data"
+autorag_upload_image: "registry.access.redhat.com/ubi9/python-311"
+autorag_sample_data_base_url: "https://raw.githubusercontent.com/red-hat-data-services/red-hat-ai-examples/main/examples/autorag/data/rh_summit_2026"
+autorag_sample_doc_days: ["20260511", "20260512", "20260513", "20260514"]
+# Compiled Documents RAG Optimization Pipeline (branch pinned to the RHOAI minor)
+autorag_pipeline_ref: "rhoai-3.4"
+autorag_pipeline_url: "https://raw.githubusercontent.com/red-hat-data-services/pipelines-components/{{ autorag_pipeline_ref }}/pipelines/training/autorag/documents_rag_optimization_pipeline/pipeline.yaml"
+autorag_pipeline_file: "/tmp/autorag_pipeline.yaml"
+autorag_pipeline_name: "documents-rag-optimization"
+autorag_pipeline_sa: "autorag-pipeline"            # SA whose token hits the DSPA API
+rhoai_operator_deploy_name: "rhods-operator"       # for RELATED_IMAGE_ODH_AUTORAG_IMAGE
+# Models to evaluate. Embeddings default to the OGX-registered granite model;
+# generation models are auto-discovered from the OGX server if left empty.
+autorag_embedding_models: ["{{ ogx_embedding_provider_id }}/{{ ogx_embedding_model_id }}"]
+autorag_generation_models: []
+# Optimization run. max_rag_patterns must be in [4, 20]; metric is one of
+# faithfulness | answer_correctness | context_correctness.
+autorag_optimization_metric: "faithfulness"
+autorag_max_rag_patterns: 4
+autorag_create_run: true
+autorag_run_name: "autorag-run"
 
 # The server runs the Red Hat OGX image (odh-llama-stack-core, auto-discovered
 # from the operator's RELATED_IMAGE_RH_DISTRIBUTION) with a lean userConfig
@@ -236,7 +461,11 @@ pin_model_to_largest_gpu_node: true
 # =============================================================================
 # Model serving
 # =============================================================================
-serving_namespace: "ai-serving"
+# Shared with the OGX server (ogx_namespace) and the examples so the Gen AI
+# playground finds the served model IN THE SAME project as its Llama Stack — the
+# playground only enables a model when a matching Ready InferenceService (labeled
+# opendatahub.io/genai-asset) lives in the selected project. Keep this == ogx_namespace.
+serving_namespace: "ai-examples"
 
 # --- Model-serving observability (metrics) ----------------------------------
 # Configure monitoring for the (single-model / KServe) model-serving platform,
@@ -308,3 +537,155 @@ hf_token: ""
 
 # ODF/Noobaa location (for the noobaa storage mode).
 odf_namespace: "openshift-storage"
+
+# =============================================================================
+# Dev Spaces + Kubernetes MCP demo (devspaces-mcp command)
+# =============================================================================
+# A SELF-CONTAINED, RHOAI-FREE demo: containers/kubernetes-mcp-server runs
+# in-cluster (read-only, bound to the built-in cluster-reader ClusterRole,
+# ClusterIP only, NO Route) and OpenShift Dev Spaces workspaces drive it through
+# the Continue VS Code extension, so a developer chats with the cluster in plain
+# English. Nothing here touches a DataScienceCluster, KServe, OdhDashboardConfig
+# or LlamaStack — the whole flow works on a bare OpenShift cluster.
+#   ./ansible-runner.sh devspaces-mcp
+#   ./ansible-runner.sh devspaces-mcp --destroy
+# See examples/devspaces-mcp-demo/.
+
+# --- Dev Spaces operator + CheCluster ---------------------------------------
+devspaces_mcp_install_operator: true       # false = a CheCluster already exists; only wire up Continue
+devspaces_channel: ""                      # "" -> auto-resolve defaultChannel (package `devspaces`, redhat-operators)
+# Dev Spaces installs AllNamespaces, so it needs a GLOBAL OperatorGroup (one with
+# no targetNamespaces). It gets its own namespace rather than sharing
+# openshift-operators: OLM resolves one InstallPlan per namespace across ALL
+# subscriptions in it, and if any participant is Manual the whole plan becomes
+# Manual. On a cluster with RHOAI, openshift-operators already holds RHOAI's
+# Manual servicemeshoperator3 subscription — so an Automatic devspaces
+# subscription there silently sits in UpgradePending forever, and approving the
+# plan would also push an unrelated service-mesh upgrade. A dedicated namespace
+# (the same pattern openshift-gitops-operator uses) avoids the coupling entirely.
+devspaces_mcp_operator_namespace: "openshift-devspaces-operator"
+devspaces_mcp_namespace_che: "openshift-devspaces"   # CheCluster + the source workspaces-config objects
+devspaces_mcp_checluster_name: "devspaces"           # the product's expected CR name (console/CLI assume it)
+devspaces_mcp_user_namespace_template: "<username>-devspaces"  # per-user workspace namespace
+devspaces_mcp_workspace_start_timeout: 600 # first start downloads the Continue VSIX; 300s (default) can trip
+# Where the Continue VSIX comes from. Point at a mirror on disconnected clusters.
+# NOTE: "" DISABLES the marketplace entirely — it does not mean "use the default".
+devspaces_mcp_openvsx_url: "https://open-vsx.org"
+
+# --- Kubernetes MCP server ---------------------------------------------------
+devspaces_mcp_namespace: "devspaces-mcp"   # dedicated project for the MCP server (+ vLLM); NOT the shared ai-examples
+k8s_mcp_name: "kubernetes-mcp-server"      # Deployment/Service/SA name; also the Continue mcpServers entry name
+# NOTE the UNDERSCORES — quay.io/containers/kubernetes-mcp-server does not exist.
+k8s_mcp_image: "quay.io/containers/kubernetes_mcp_server"
+k8s_mcp_image_tag: "v0.0.66"               # pinned: `latest` moves and silently changes the toolset surface
+k8s_mcp_port: 8080                         # -> streamable-HTTP /mcp, SSE /sse, health /healthz, Prometheus /metrics
+k8s_mcp_replicas: 1                        # stateless=true makes >1 safe, but 1 keeps the demo's logs readable
+k8s_mcp_read_only: true                    # only tools annotated readOnlyHint=true are exposed — cannot mutate the cluster
+k8s_mcp_toolsets: ["core", "config", "helm"]  # core+config are the defaults; fewer tools = better selection by small models
+k8s_mcp_cluster_role: "cluster-reader"     # built-in OpenShift read-everything role; bound rather than hand-authored
+k8s_mcp_log_level: 2                       # 0-9 (klog); 2 shows tool calls without drowning the pod log
+k8s_mcp_memory_limit: "512Mi"              # single Go binary, no runtime deps
+k8s_mcp_force_restart: true                # config.toml only re-reads on SIGHUP -> roll the Deployment when it changes
+k8s_mcp_create_networkpolicy: true         # pre-empt an ingress default-deny between workspace namespaces and this one
+k8s_mcp_extra_client_namespaces: []        # extra namespaces allowed to reach the MCP Service
+# Belt-and-braces on top of read_only: never surface these at all.
+k8s_mcp_denied_resources:
+  - { group: "", version: "v1", kind: "Secret" }
+  - { group: "oauth.openshift.io", version: "v1", kind: "OAuthAccessToken" }
+
+# --- LLM resolution ladder ---------------------------------------------------
+# MCP supplies TOOLS, not a model. mode=auto resolves one:
+#   (a) GPU nodes with enough allocatable VRAM -> a PLAIN vLLM Deployment (no KServe)
+#   (b) else a Ready InferenceService anywhere  -> reuse its predictor
+#   (c) else a user-supplied OpenAI-compatible endpoint
+devspaces_mcp_llm_mode: "auto"             # auto | vllm | rhoai | openai_compatible
+devspaces_mcp_install_gpu_stack: false     # true = install the (RHOAI-free) nfd + gpu_operator roles first
+devspaces_mcp_vllm_min_vram_gib: 20        # below this an 8B FP8 model OOMs at 16k ctx; fall through instead of crashlooping
+
+# --- Branch (a): plain vLLM — NO ServingRuntime, NO InferenceService ---------
+devspaces_mcp_vllm_name: "vllm"
+devspaces_mcp_vllm_image: "{{ vllm_cuda_image }}"   # reuse the repo's pinned image; rocm variant picked automatically for AMD
+devspaces_mcp_vllm_port: 8000              # vLLM's OpenAI server default -> Continue apiBase http://<svc>:8000/v1
+devspaces_mcp_vllm_model_hf_repo: ""       # "" -> auto-fit the largest model_catalog entry inside weights_budget_gib
+devspaces_mcp_vllm_max_model_len: 16384    # MCP tool schemas are large; raise to 32768 if agent turns hit the limit
+devspaces_mcp_vllm_gpu_memory_utilization: 0.90
+# modelcar = pull the Red Hat OCI modelcar (no huggingface.co egress; the cluster's
+# global pull secret already covers registry.redhat.io). hf = download at startup.
+devspaces_mcp_vllm_weights_mode: "modelcar"
+devspaces_mcp_vllm_pvc_size: "80Gi"        # weights + HF cache
+devspaces_mcp_vllm_storage_class: ""       # "" -> the default StorageClass; falls back to emptyDir with a warning
+devspaces_mcp_vllm_shm_size: "2Gi"         # /dev/shm for NCCL when tensor-parallel > 1
+devspaces_mcp_vllm_startup_minutes: 30     # weights load/download budget for the startupProbe + readiness wait
+
+# --- Branch (c): any OpenAI-compatible endpoint -----------------------------
+devspaces_mcp_openai_base_url: ""          # e.g. https://api.example.com/v1
+devspaces_mcp_openai_model: ""
+devspaces_mcp_openai_api_key: ""
+
+# --- Continue (the IDE client) ----------------------------------------------
+devspaces_mcp_continue_extension_id: "Continue.continue"   # publisher `Continue`, name `continue` on Open VSX
+devspaces_mcp_workspace_home: "/home/user" # HOME inside che-code; ~/.continue and ~/.aws mount relative to it
+devspaces_mcp_mcp_transport: "streamable-http"   # -> /mcp (preferred); `sse` -> /sse for older clients
+devspaces_mcp_continue_agent_rules: true   # ship a rules: block telling the agent it is read-only
+devspaces_mcp_disable_autocomplete: true   # one chat model can't also do FIM; keeps the demo quiet
+devspaces_mcp_pause_indexing: true         # Continue's codebase index wants an embeddings model we don't serve
+
+# --- OGX / Llama Stack integration (optional) --------------------------------
+# Register the Kubernetes MCP server as an OGX toolgroup so its tools appear in
+# the RHOAI Gen AI playground tool picker. Auto-skips when no OGX route exists,
+# so it is safe to leave on for the RHOAI-free path.
+devspaces_mcp_register_with_ogx: true
+k8s_mcp_toolgroup_id: "mcp::openshift"       # toolgroup id inside Llama Stack
+# OGX lives in ogx_namespace (default ai-examples), which the MCP NetworkPolicy
+# would otherwise block — mcp_server.yml adds it to the allowed callers when this
+# is on. Same for Lightspeed below.
+
+# --- OpenShift Lightspeed (optional) -----------------------------------------
+# Install OpenShift Lightspeed and point it at the SAME model this role resolved
+# (the plain vLLM Deployment, or the InferenceService/OGX install it reused), then
+# register MCP tool servers so chat answers come from live cluster state.
+devspaces_mcp_enable_lightspeed: false
+lightspeed_namespace: "openshift-lightspeed"
+lightspeed_channel: ""                       # "" -> defaultChannel from the packagemanifest
+lightspeed_operator_namespace: "openshift-lightspeed"
+# OLS requires a credentialsSecretRef even for an unauthenticated in-cluster
+# endpoint; this Secret holds a placeholder `apitoken`.
+lightspeed_api_secret: "ols-llm-api-keys"
+lightspeed_provider_name: "ogx-model-serving"
+# rhoai_vllm speaks vLLM's OpenAI dialect — correct for both the raw vLLM
+# Deployment and a KServe/RHOAI predictor. Use `openai` for a generic endpoint.
+lightspeed_provider_type: "rhoai_vllm"
+# Empty: use the endpoint + model the LLM ladder resolved (dsmcp_llm_*).
+lightspeed_model_url: ""
+lightspeed_model_name: ""
+
+# MCP servers registered on the OLSConfig. spec.mcpServers is at the ROOT of spec
+# (not under spec.ols), and needs spec.featureGates: [MCPServer] or it is silently
+# ignored. Needs lightspeed-operator >= 1.0.10.
+lightspeed_register_k8s_mcp: true            # our read-only kubernetes-mcp-server
+lightspeed_enable_incident_mcp: true         # COO Incident Detection MCP (cluster-health)
+lightspeed_manage_coo: true                  # install the Cluster Observability Operator if absent
+# COO gets its OWN namespace + a global OperatorGroup rather than sharing
+# openshift-operators, whose single InstallPlan RHOAI pins to Manual approval.
+coo_namespace: "openshift-cluster-observability-operator"
+# Where COO's health-analyzer operand actually runs. Discovered at run time by
+# incident_mcp.yml; this default only applies if the probe finds nothing.
+coo_operand_namespace: "{{ coo_namespace }}"
+coo_channel: ""                              # "" -> defaultChannel
+coo_incident_mcp_port: 8085
+# The upstream manifests name the Deployment and the Service differently.
+coo_incident_mcp_deployment: "cluster-health-analyzer-mcp"   # Service is cluster-health-mcp-server
+# Dev-preview manifests for the cluster-health MCP server (SA + Deployment + Service).
+coo_incident_mcp_manifests: "https://raw.githubusercontent.com/openshift/cluster-health-analyzer/refs/heads/mcp-dev-preview/manifests/mcp"
+
+# --- Demo project (opened in Dev Spaces) -------------------------------------
+devspaces_mcp_demo_repo_url: "https://github.com/MoOyeg/rhoai-ogx"   # -e your fork; builds the factory URL
+devspaces_mcp_demo_devfile_path: "examples/devspaces-mcp-demo/devfile.yaml"
+devspaces_mcp_deploy_sample_workload: true # 1 healthy + 1 ImagePullBackOff + 1 OOMKilled workload to diagnose
+# Grant Dev Spaces user namespaces + Lightspeed ingress to the OGX server. Needed
+# whenever the LLM endpoint is an in-cluster OGX: the operator-managed policy
+# admits only the same namespace, redhat-ods-applications and the router.
+devspaces_mcp_allow_ogx_ingress: true
+ogx_extra_client_namespaces: []
+
+devspaces_mcp_delete_namespace: true       # destroy: also drop devspaces_mcp_namespace (it is dedicated)

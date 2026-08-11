@@ -1,0 +1,187 @@
+---
+# Optional: install OpenShift Lightspeed and wire it to the SAME model this role
+# resolved, with MCP tool servers registered so chat answers come from live
+# cluster state rather than generic documentation.
+#
+# Two MCP servers are supported:
+#   * our read-only kubernetes-mcp-server (pods/events/logs/nodes/helm)
+#   * the Cluster Observability Operator's Incident Detection MCP
+#     (cluster-health-analyzer) — "what is broken right now?"
+
+- name: Lightspeed — an LLM must have been resolved first
+  ansible.builtin.fail:
+    msg: >-
+      devspaces_mcp_enable_lightspeed=true but no LLM was resolved
+      ({{ dsmcp_llm_source | default('no reason recorded') }}). Lightspeed needs a
+      model endpoint. Give the ladder a GPU, an InferenceService, or
+      -e devspaces_mcp_llm_mode=openai_compatible with a base URL + model.
+  when:
+    - dsmcp_llm_backend == 'none'
+    - (lightspeed_model_url | length) == 0
+
+- name: Lightspeed — resolve the model endpoint
+  ansible.builtin.set_fact:
+    # Explicit vars win; otherwise reuse whatever the ladder picked, which is the
+    # plain vLLM Deployment or the RHOAI/OGX InferenceService it found.
+    ols_model_url: "{{ lightspeed_model_url if (lightspeed_model_url | length) > 0 else dsmcp_llm_api_base }}"
+    ols_model_name: "{{ lightspeed_model_name if (lightspeed_model_name | length) > 0 else dsmcp_llm_model }}"
+
+# --- operator ---------------------------------------------------------------
+- name: Lightspeed — is the operator CSV already Succeeded?
+  ansible.builtin.command: >-
+    oc get csv -n {{ lightspeed_operator_namespace }}
+    -o jsonpath='{.items[?(@.spec.displayName=="OpenShift Lightspeed Operator")].status.phase}'
+  register: _ols_phase0
+  changed_when: false
+  failed_when: false
+
+- name: Lightspeed — record whether the operator is already installed
+  ansible.builtin.set_fact:
+    lightspeed_installed: "{{ 'Succeeded' in (_ols_phase0.stdout | default('')) }}"
+
+- name: Lightspeed — install the operator
+  when: not (lightspeed_installed | bool)
+  block:
+    - name: Lightspeed — resolve the subscription channel
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+      vars:
+        rc_pkg: lightspeed-operator
+        rc_catalog: redhat-operators
+        rc_override: "{{ lightspeed_channel }}"
+
+    # Lightspeed installs OwnNamespace, so it needs its own namespace +
+    # OperatorGroup (unlike Dev Spaces, which is AllNamespaces).
+    - name: Lightspeed — namespace + OperatorGroup + Subscription
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          - apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: "{{ lightspeed_namespace }}"
+          - apiVersion: operators.coreos.com/v1
+            kind: OperatorGroup
+            metadata:
+              name: openshift-lightspeed
+              namespace: "{{ lightspeed_namespace }}"
+            spec:
+              targetNamespaces:
+                - "{{ lightspeed_namespace }}"
+          - apiVersion: operators.coreos.com/v1alpha1
+            kind: Subscription
+            metadata:
+              name: lightspeed-operator
+              namespace: "{{ lightspeed_namespace }}"
+            spec:
+              channel: "{{ resolved_channel }}"
+              installPlanApproval: Automatic
+              name: lightspeed-operator
+              source: redhat-operators
+              sourceNamespace: openshift-marketplace
+
+    - name: Lightspeed — wait for the operator CSV to Succeed
+      ansible.builtin.command: >-
+        oc get csv -n {{ lightspeed_operator_namespace }}
+        -o jsonpath='{.items[?(@.spec.displayName=="OpenShift Lightspeed Operator")].status.phase}'
+      register: _ols_phase
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: "'Succeeded' in (_ols_phase.stdout | default(''))"
+
+- name: Lightspeed — confirm the OLSConfig CRD is registered
+  ansible.builtin.command: oc get crd olsconfigs.ols.openshift.io
+  register: _ols_crd
+  changed_when: false
+  failed_when: false
+  retries: 20
+  delay: 10
+  until: _ols_crd.rc == 0
+
+- name: Lightspeed — the operator did not install
+  ansible.builtin.fail:
+    msg: >-
+      olsconfigs.ols.openshift.io is not registered — the Lightspeed operator did not
+      install. Check: oc get csv -n {{ lightspeed_operator_namespace }} | grep -i lightspeed
+  when: _ols_crd.rc != 0
+
+# --- incident detection MCP (Cluster Observability Operator) -----------------
+- name: Lightspeed — Incident Detection MCP
+  ansible.builtin.include_tasks: incident_mcp.yml
+  when: lightspeed_enable_incident_mcp | bool
+
+# --- OLSConfig --------------------------------------------------------------
+# The provider needs a credentialsSecretRef even when the endpoint takes no
+# credentials, so give it a placeholder.
+- name: Lightspeed — placeholder API-token Secret
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ lightspeed_api_secret }}"
+        namespace: "{{ lightspeed_namespace }}"
+      type: Opaque
+      stringData:
+        apitoken: "not-needed-in-cluster"
+
+# The cluster-health MCP server sits in coo_namespace because the upstream
+# manifests hardcode metadata.namespace — that is true even when COO's own
+# operand runs elsewhere (coo_operand_namespace), which is why the two differ.
+# (Keep prose OUT of the {{ }} below — Jinja has no # comment syntax and fails
+# with "unexpected char '#'".)
+- name: Lightspeed — assemble the MCP server list
+  ansible.builtin.set_fact:
+    ols_mcp_servers: >-
+      {{ ([{'name': k8s_mcp_name, 'url': k8s_mcp_url}] if (lightspeed_register_k8s_mcp | bool) else [])
+         + ([{'name': 'cluster-health',
+              'url': 'http://cluster-health-mcp-server.' ~ coo_namespace
+                     ~ '.svc.cluster.local:' ~ coo_incident_mcp_port ~ '/mcp',
+              'header': 'kubernetes-authorization'}]
+            if ((lightspeed_enable_incident_mcp | bool) and (coo_incident_mcp_ready | default(false) | bool))
+            else []) }}
+
+# Our MCP server runs cluster_provider_strategy=in-cluster, so it authenticates
+# with its OWN cluster-reader ServiceAccount and ignores any inbound token —
+# every Lightspeed user therefore sees what cluster-reader sees. The incident MCP
+# is the opposite: it REQUIRES the per-user token, hence the header on that one.
+- name: Lightspeed — OLSConfig (provider + MCP servers)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'olsconfig.yaml.j2') | from_yaml }}"
+
+- name: Lightspeed — wait for the app server rollout
+  ansible.builtin.command: >-
+    oc rollout status deploy/lightspeed-app-server
+    -n {{ lightspeed_namespace }} --timeout=300s
+  register: _ols_rollout
+  changed_when: false
+  failed_when: false
+  retries: 5
+  delay: 20
+  until: _ols_rollout.rc == 0
+
+- name: Lightspeed — confirm the app server discovered the MCP tools
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc logs -n {{ lightspeed_namespace }} deploy/lightspeed-app-server \
+      -c lightspeed-service-api --tail=200 2>/dev/null | grep -iE 'mcp|tool' | tail -12
+  args:
+    executable: /bin/bash
+  register: _ols_tools
+  changed_when: false
+  failed_when: false
+
+- name: Lightspeed — summary
+  ansible.builtin.debug:
+    msg:
+      - "Lightspeed provider: {{ lightspeed_provider_name }} ({{ lightspeed_provider_type }})"
+      - "  model:   {{ ols_model_name }}  @  {{ ols_model_url }}"
+      - "  source:  {{ dsmcp_llm_source | default('explicit override') }}"
+      - "MCP servers registered: {{ ols_mcp_servers | map(attribute='name') | join(', ') | default('(none)', true) }}"
+      - "  rollout: {{ 'ready' if _ols_rollout.rc == 0 else 'still starting' }}"
+      - "Ask it from the console: ? -> OpenShift Lightspeed"
+      - "  \"What incidents are currently detected on this cluster?\"   (cluster-health MCP)"
+      - "  \"Which pods in {{ devspaces_mcp_namespace }} are failing and why?\"   ({{ k8s_mcp_name }})"

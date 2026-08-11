@@ -1,0 +1,104 @@
+---
+# The cluster is up. Label the GPU nodes so they are obvious in `oc get nodes`,
+# then hand off — NFD and the NVIDIA GPU operator are installed by the normal
+# './ansible-runner.sh operators' flow, not here.
+
+- name: List the cluster nodes
+  kubernetes.core.k8s_info:
+    kind: Node
+    kubeconfig: "{{ compact_asset_dir }}/auth/kubeconfig"
+  register: compact_nodes
+
+- name: Mark the GPU control-plane nodes
+  kubernetes.core.k8s:
+    kubeconfig: "{{ compact_asset_dir }}/auth/kubeconfig"
+    state: patched
+    kind: Node
+    name: "{{ item.metadata.name }}"
+    definition:
+      metadata:
+        # Ansible templates dict VALUES, not dict KEYS — a bare
+        # "{{ compact_gpu_node_label }}": "" key reaches the API server
+        # un-rendered and is rejected as an invalid label name. Build the
+        # whole mapping in one expression so the key is evaluated.
+        labels: "{{ {compact_gpu_node_label: ''} }}"
+  loop: "{{ compact_nodes.resources }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when: >-
+    item.metadata.labels['node.kubernetes.io/instance-type'] | default('')
+    == compact_gpu_instance_type
+
+# --- hand the cluster to the rest of the repo -------------------------------
+# ansible-runner.sh mounts the repo root at /workspace and its resolve_kubeconfig
+# falls back to <repo>/kubeconfig when $KUBECONFIG is unset, so putting the new
+# cluster's kubeconfig there is what makes './ansible-runner.sh install' work
+# straight after this playbook with nothing to export.
+- name: Read the new cluster's kubeconfig
+  ansible.builtin.stat:
+    path: "{{ compact_asset_dir }}/auth/kubeconfig"
+    checksum_algorithm: sha256
+  register: compact_new_kubeconfig
+  when: compact_copy_kubeconfig | bool
+
+- name: Look for a kubeconfig already in the repo root
+  ansible.builtin.stat:
+    path: "{{ compact_repo_kubeconfig }}"
+    checksum_algorithm: sha256
+  register: compact_repo_kubeconfig_stat
+  when: compact_copy_kubeconfig | bool
+
+# That file may well be a live cluster someone else's work depends on — never
+# overwrite it without leaving a copy. (kubeconfig.* is gitignored too.)
+- name: Keep the kubeconfig that is already there as kubeconfig.bak
+  ansible.builtin.copy:
+    src: "{{ compact_repo_kubeconfig }}"
+    dest: "{{ compact_repo_kubeconfig }}.bak"
+    remote_src: true
+    mode: "0600"
+  register: compact_kubeconfig_backup
+  when:
+    - compact_copy_kubeconfig | bool
+    - compact_repo_kubeconfig_stat.stat.exists
+    - compact_repo_kubeconfig_stat.stat.checksum != compact_new_kubeconfig.stat.checksum
+
+- name: Copy the cluster kubeconfig to the repo root
+  ansible.builtin.copy:
+    src: "{{ compact_asset_dir }}/auth/kubeconfig"
+    dest: "{{ compact_repo_kubeconfig }}"
+    remote_src: true
+    mode: "0600"
+  when: compact_copy_kubeconfig | bool
+
+- name: Summary
+  ansible.builtin.debug:
+    msg: |-
+      Compact cluster {{ compact_cluster_name }}.{{ compact_base_domain }} is up.
+
+      Nodes:
+      {% for node in compact_nodes.resources %}
+        {{ "%-45s" | format(node.metadata.name) }} {{ node.metadata.labels['node.kubernetes.io/instance-type'] | default('?') }}{{ '  <-- GPU' if node.metadata.labels['node.kubernetes.io/instance-type'] | default('') == compact_gpu_instance_type else '' }}
+      {% endfor %}
+
+      Console : https://console-openshift-console.apps.{{ compact_cluster_name }}.{{ compact_base_domain }}
+      Login   : kubeadmin / {{ compact_asset_root_host }}/{{ compact_cluster_name }}/auth/kubeadmin-password
+
+      {% if compact_copy_kubeconfig | bool %}
+      kubeconfig copied to ./kubeconfig in the repo root, which ansible-runner.sh
+      picks up on its own — nothing to export.
+      {% if compact_kubeconfig_backup.changed | default(false) %}
+      The kubeconfig that was already there was kept as ./kubeconfig.bak.
+      {% endif %}
+      {% else %}
+      export KUBECONFIG={{ compact_asset_root_host }}/{{ compact_cluster_name }}/auth/kubeconfig
+      {% endif %}
+
+      Next — install RHOAI + OGX onto it (NFD and the NVIDIA GPU operator are
+      installed by the 'operators' step; the first GPU driver build takes 10-15 min):
+
+        ./ansible-runner.sh install
+        ./ansible-runner.sh gpu-scan
+
+      When you are done, delete the cluster (GPU instances are billed hourly):
+
+        ./ansible-runner.sh hack-aws-compact-gpu --destroy -e compact_cluster_name={{ compact_cluster_name }}

@@ -67,6 +67,27 @@
     effective_features: "{{ (effective_features + ['user_workload_monitoring']) | unique }}"
   when: (effective_features | intersect(rhoai_features_requiring_uwm | default([]))) | length > 0
 
+# ogx_tracing needs both halves of the pipe: the OGX server that emits the OTLP
+# traces and the MLflow backend that ingests them. Forced in the same order as
+# above so a user can ask for the outcome, not the ingredients.
+- name: Features — force mlflow when an MLflow-dependent feature is selected
+  ansible.builtin.set_fact:
+    effective_features: "{{ (effective_features + ['mlflow']) | unique }}"
+  when: (effective_features | intersect(rhoai_features_requiring_mlflow | default([]))) | length > 0
+
+- name: Features — force ogx when an OGX-dependent feature is selected
+  ansible.builtin.set_fact:
+    effective_features: "{{ (effective_features + ['ogx']) | unique }}"
+  when: (effective_features | intersect(rhoai_features_requiring_ogx | default([]))) | length > 0
+
+# ogx pulls in kserve, so re-apply that edge after the line above may have added
+# it — otherwise `-e rhoai_enabled_features=ogx_tracing` enables ogx but not the
+# kserve it depends on.
+- name: Features — re-apply the kserve edge after transitive additions
+  ansible.builtin.set_fact:
+    effective_features: "{{ (effective_features + ['model_serving']) | unique }}"
+  when: (effective_features | intersect(rhoai_features_requiring_kserve)) | length > 0
+
 - name: Features — final selection
   ansible.builtin.debug:
     msg: "Enabling features: {{ effective_features | sort | join(', ') }}"

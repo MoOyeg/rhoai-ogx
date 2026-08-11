@@ -1,0 +1,52 @@
+# Dev Spaces user namespaces carry app.kubernetes.io/component=workspaces-namespace
+# (che-operator's WorkspacesNamespaceComponentName constant). che ships an
+# `allow-all-egress` policy into those namespaces, so workspace -> MCP egress is
+# already permitted; the exposure is on OUR side, where an ingress default-deny
+# would silently black-hole the MCP Service. This policy pre-empts that.
+#
+# The podSelector is scoped to the MCP pods and is NEVER `{}` — an empty selector
+# ingress-isolates every pod in the project (see the OGX router-ingress trap in
+# CLAUDE.md, which cost a silent OGX -> vLLM timeout).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-devspaces-workspaces-to-mcp
+  namespace: {{ devspaces_mcp_namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ k8s_mcp_name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              app.kubernetes.io/component: workspaces-namespace
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ devspaces_mcp_namespace_che }}
+        # Same namespace (the verification probe pods run here).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ devspaces_mcp_namespace }}
+{% if devspaces_mcp_register_with_ogx | bool %}
+        # OGX / Llama Stack calls the MCP server directly when a toolgroup is
+        # invoked. Without this the toolgroup registers fine and every tool call
+        # then times out — the same silent failure as the OGX router-ingress trap.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ ogx_namespace | default('ai-examples') }}
+{% endif %}
+{% if devspaces_mcp_enable_lightspeed | bool %}
+        # lightspeed-app-server dials the MCP server on every tool call.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ lightspeed_namespace }}
+{% endif %}
+{% for ns in k8s_mcp_extra_client_namespaces %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ ns }}
+{% endfor %}
+      ports:
+        - { protocol: TCP, port: {{ k8s_mcp_port }} }

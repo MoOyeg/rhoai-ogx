@@ -1,0 +1,166 @@
+---
+# Install the Red Hat OpenShift Dev Spaces operator via OLM and create a minimal
+# CheCluster. Mirrors roles/rhoai_operator/tasks/main.yml: short-circuit on an
+# already-Succeeded CSV, resolve the channel from the packagemanifest, subscribe,
+# wait for the CSV, confirm the CRD, then create the CR.
+
+- name: Dev Spaces — is the operator CSV already Succeeded?
+  ansible.builtin.command: >-
+    oc get csv -n {{ devspaces_mcp_operator_namespace }}
+    -o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift Dev Spaces")].status.phase}'
+  register: _ds_phase0
+  changed_when: false
+  failed_when: false
+
+- name: Dev Spaces — record whether the operator is already installed
+  ansible.builtin.set_fact:
+    devspaces_installed: "{{ 'Succeeded' in (_ds_phase0.stdout | default('')) }}"
+
+- name: Dev Spaces — operator already installed
+  ansible.builtin.debug:
+    msg: "Dev Spaces operator CSV is already Succeeded in {{ devspaces_mcp_operator_namespace }} — skipping the install."
+  when: devspaces_installed | bool
+
+- name: Dev Spaces — install the operator
+  when: not (devspaces_installed | bool)
+  block:
+    - name: Dev Spaces — resolve the subscription channel
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+      vars:
+        rc_pkg: devspaces
+        rc_catalog: redhat-operators
+        rc_override: "{{ devspaces_channel }}"
+
+    # Dedicated namespace + a GLOBAL OperatorGroup (no targetNamespaces, which is
+    # what AllNamespaces install mode requires). Deliberately NOT
+    # openshift-operators: OLM builds one InstallPlan per namespace spanning every
+    # subscription in it, so RHOAI's Manual servicemeshoperator3 subscription there
+    # would make our Automatic plan Manual too, and it would hang in
+    # UpgradePending. Same pattern as openshift-gitops-operator.
+    - name: Dev Spaces — namespace + global OperatorGroup + Subscription
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          - apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: "{{ devspaces_mcp_operator_namespace }}"
+          - apiVersion: operators.coreos.com/v1
+            kind: OperatorGroup
+            metadata:
+              name: devspaces-operator-group
+              namespace: "{{ devspaces_mcp_operator_namespace }}"
+            # No spec.targetNamespaces == global == AllNamespaces.
+            spec: {}
+          - apiVersion: operators.coreos.com/v1alpha1
+            kind: Subscription
+            metadata:
+              name: devspaces
+              namespace: "{{ devspaces_mcp_operator_namespace }}"
+            spec:
+              channel: "{{ resolved_channel }}"
+              installPlanApproval: Automatic
+              name: devspaces
+              source: redhat-operators
+              sourceNamespace: openshift-marketplace
+
+    # An Automatic subscription should never need approval — if it does, it was
+    # bundled into a shared InstallPlan with a Manual one. Say so precisely
+    # instead of timing out on the CSV wait with no explanation.
+    - name: Dev Spaces — detect a blocked (manual-approval) InstallPlan
+      ansible.builtin.command: >-
+        oc get subscription devspaces -n {{ devspaces_mcp_operator_namespace }}
+        -o jsonpath={.status.state}
+      register: _ds_sub_state
+      changed_when: false
+      failed_when: false
+      retries: 12
+      delay: 10
+      until: "'UpgradePending' not in (_ds_sub_state.stdout | default(''))"
+
+    - name: Dev Spaces — InstallPlan needs manual approval
+      ansible.builtin.fail:
+        msg: >-
+          The devspaces Subscription is stuck in UpgradePending, which means its
+          InstallPlan requires manual approval even though we asked for Automatic —
+          it has been bundled with a Manual subscription in the same namespace.
+          Inspect with:
+          oc get installplan -n {{ devspaces_mcp_operator_namespace }}
+          and check which CSVs it would install before approving.
+      when: "'UpgradePending' in (_ds_sub_state.stdout | default(''))"
+
+    - name: Dev Spaces — wait for the operator CSV to Succeed
+      ansible.builtin.command: >-
+        oc get csv -n {{ devspaces_mcp_operator_namespace }}
+        -o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift Dev Spaces")].status.phase}'
+      register: _ds_phase
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: "'Succeeded' in (_ds_phase.stdout | default(''))"
+
+- name: Dev Spaces — confirm the CheCluster CRD is registered
+  ansible.builtin.command: oc get crd checlusters.org.eclipse.che
+  register: _che_crd
+  changed_when: false
+  failed_when: false
+  retries: 20
+  delay: 10
+  until: _che_crd.rc == 0
+
+- name: Dev Spaces — CRD never appeared
+  ansible.builtin.fail:
+    msg: >-
+      The checlusters.org.eclipse.che CRD is not registered — the Dev Spaces
+      operator did not install. Check:
+      oc get csv -n {{ devspaces_mcp_operator_namespace }} | grep -i devspaces
+  when: _che_crd.rc != 0
+
+# An existing CheCluster is patched, not replaced: kubernetes.core.k8s merges,
+# and everything we do not set keeps the CRD's own defaults.
+- name: Dev Spaces — Namespace + CheCluster
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'checluster.yaml.j2') | from_yaml_all | list }}"
+
+- name: Dev Spaces — wait for chePhase=Active
+  ansible.builtin.command: >-
+    oc get checluster {{ devspaces_mcp_checluster_name }}
+    -n {{ devspaces_mcp_namespace_che }} -o jsonpath={.status.chePhase}
+  register: _che_phase
+  changed_when: false
+  failed_when: false
+  retries: 60
+  delay: 15
+  until: "'Active' in (_che_phase.stdout | default(''))"
+
+- name: Dev Spaces — read the dashboard URL
+  ansible.builtin.command: >-
+    oc get checluster {{ devspaces_mcp_checluster_name }}
+    -n {{ devspaces_mcp_namespace_che }} -o jsonpath={.status.cheURL}
+  register: _che_url
+  changed_when: false
+  failed_when: false
+
+- name: Dev Spaces — read the user-namespace template
+  ansible.builtin.command: >-
+    oc get checluster {{ devspaces_mcp_checluster_name }}
+    -n {{ devspaces_mcp_namespace_che }}
+    -o jsonpath={.spec.devEnvironments.defaultNamespace.template}
+  register: _che_ns_tpl
+  changed_when: false
+  failed_when: false
+
+- name: Dev Spaces — endpoint facts
+  ansible.builtin.set_fact:
+    devspaces_url: "{{ _che_url.stdout | default('') | trim }}"
+    devspaces_ns_template: >-
+      {{ (_che_ns_tpl.stdout | default('') | trim) | default(devspaces_mcp_user_namespace_template, true) }}
+
+- name: Dev Spaces — ready
+  ansible.builtin.debug:
+    msg:
+      - "Dev Spaces: {{ devspaces_url | default('(no cheURL yet)', true) }}"
+      - "chePhase: {{ _che_phase.stdout | default('?') | trim }}"
+      - "Workspace namespace template: {{ devspaces_ns_template }}"

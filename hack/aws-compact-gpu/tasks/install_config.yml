@@ -1,0 +1,32 @@
+---
+# preflight.yml decided this (and asked, when the directory was not empty): the
+# installer applies everything under <dir>/cluster-api/, and a previous run's
+# per-infra-ID machine manifests survive there and get applied alongside this run's.
+- name: Clear the previous run's assets
+  ansible.builtin.file:
+    path: "{{ compact_asset_dir }}"
+    state: absent
+  when: compact_reset_assets | default(false) | bool
+
+- name: Create the asset directory
+  ansible.builtin.file:
+    path: "{{ compact_asset_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Render install-config.yaml
+  ansible.builtin.template:
+    src: install-config.yaml.j2
+    dest: "{{ compact_asset_dir }}/install-config.yaml"
+    mode: "0600"
+  no_log: true
+
+# `openshift-install create manifests` consumes (deletes) install-config.yaml —
+# keep a copy so the run is reproducible and reviewable afterwards.
+- name: Keep a copy of install-config.yaml
+  ansible.builtin.copy:
+    src: "{{ compact_asset_dir }}/install-config.yaml"
+    dest: "{{ compact_asset_dir }}/install-config.yaml.bak"
+    remote_src: true
+    mode: "0600"
+  no_log: true

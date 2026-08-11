@@ -1,0 +1,59 @@
+---
+# Dev Spaces + Kubernetes MCP server demo — RHOAI-FREE.
+#
+# Order matters: the MCP server URL and the resolved LLM endpoint are both inputs
+# to the Continue config, so workspace_config.yml runs after both.
+
+- name: Dev Spaces MCP — validate the LLM mode
+  ansible.builtin.assert:
+    that:
+      - devspaces_mcp_llm_mode in ['auto', 'vllm', 'rhoai', 'openai_compatible']
+    fail_msg: >-
+      devspaces_mcp_llm_mode must be one of auto|vllm|rhoai|openai_compatible
+      (got '{{ devspaces_mcp_llm_mode }}').
+
+- name: Dev Spaces MCP — install the Dev Spaces operator + CheCluster
+  ansible.builtin.include_tasks: devspaces_operator.yml
+  when: devspaces_mcp_install_operator | bool
+
+- name: Dev Spaces MCP — deploy the Kubernetes MCP server
+  ansible.builtin.include_tasks: mcp_server.yml
+
+- name: Dev Spaces MCP — resolve the LLM backend
+  ansible.builtin.include_tasks: resolve_llm.yml
+
+- name: Dev Spaces MCP — deploy plain vLLM (no KServe, no RHOAI)
+  ansible.builtin.include_tasks: vllm.yml
+  when: dsmcp_llm_backend == 'vllm'
+
+- name: Dev Spaces MCP — deploy the sample workloads to diagnose
+  ansible.builtin.include_tasks: sample_workload.yml
+  when: devspaces_mcp_deploy_sample_workload | bool
+
+# When the resolved LLM is an in-cluster OGX server, its operator-managed
+# NetworkPolicy does not admit Dev Spaces user namespaces or Lightspeed. Grant
+# them explicitly, or every chat silently times out.
+- name: Dev Spaces MCP — allow OGX clients through the OGX NetworkPolicy
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'ogx_client_networkpolicy.yaml.j2') | from_yaml }}"
+  when:
+    - devspaces_mcp_allow_ogx_ingress | default(true) | bool
+    - (ogx_namespace | default('') | length) > 0
+    - (dsmcp_llm_api_base | default('')) is search(ogx_namespace | default('ai-examples'))
+
+- name: Dev Spaces MCP — provision Continue into every workspace
+  ansible.builtin.include_tasks: workspace_config.yml
+
+# Optional integrations. Both are self-skipping on a cluster that lacks the
+# backing component, so the RHOAI-free path is unaffected.
+- name: Dev Spaces MCP — register the MCP server as an OGX toolgroup
+  ansible.builtin.include_tasks: ogx_register.yml
+  when: devspaces_mcp_register_with_ogx | bool
+
+- name: Dev Spaces MCP — install OpenShift Lightspeed on the same model
+  ansible.builtin.include_tasks: lightspeed.yml
+  when: devspaces_mcp_enable_lightspeed | bool
+
+- name: Dev Spaces MCP — verify
+  ansible.builtin.include_tasks: verify.yml

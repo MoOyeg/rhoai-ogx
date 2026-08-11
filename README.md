@@ -67,11 +67,37 @@ Or run the phases individually:
 | `models` | Auto-fit / choose a model, obtain it, and serve it (KServe + vLLM) |
 | `ogx` | Activate OGX / Gen AI Playground only |
 | `validate` | Pre-flight + post-install verification summary |
+| `devspaces-mcp` | **No RHOAI:** Kubernetes MCP server in-cluster + OpenShift Dev Spaces + Continue — chat with the cluster from a browser IDE. Add `--destroy` to tear it down. See [examples/devspaces-mcp-demo/](examples/devspaces-mcp-demo/) |
 | `destroy --destroy` | Remove model serving, OGX, and the DataScienceCluster |
+| `hack-aws-compact-gpu` | **hack:** create a cluster to install onto — see below |
 | `run <playbook>` | Run an arbitrary playbook |
 | `shell` | Shell into the Ansible container |
 
 Any extra flags pass straight through to `ansible-playbook` (`-v`, `--syntax-check`, `-e ...`).
+
+### Don't have a cluster? `hack-aws-compact-gpu`
+
+Everything above needs an existing cluster. [`hack/aws-compact-gpu/`](hack/aws-compact-gpu/)
+creates one: a **compact** OpenShift cluster on AWS (3 schedulable control-plane nodes,
+0 workers) where **2 of the 3 nodes are GPU instances** — enough to exercise GPU
+scheduling and node selection, which a uniformly-GPU cluster does not.
+
+```bash
+aws configure                            # or: aws sso login
+export PULL_SECRET=~/pull-secret.json
+
+./ansible-runner.sh hack-aws-compact-gpu             # ~40-55 min, prompts before billing
+export KUBECONFIG=$PWD/hack/aws-compact-gpu/clusters/ogx-compact/auth/kubeconfig
+./ansible-runner.sh install                          # then the normal flow
+
+./ansible-runner.sh hack-aws-compact-gpu --destroy   # GPU instances are billed hourly
+```
+
+It needs AWS credentials and a pull secret rather than a kubeconfig, and it stops once the
+cluster is up — NFD and the NVIDIA GPU operator are installed by the usual `operators`
+step. See [hack/aws-compact-gpu/README.md](hack/aws-compact-gpu/README.md) for how a
+heterogeneous control plane is built (install-config cannot express one) and for the
+full variable list.
 
 ## RHOAI "Develop" features
 
@@ -153,6 +179,9 @@ roles/
   datasciencecluster/   # DSCI + DataScienceCluster(features) + OGX + genAiStudio
   gpu_scan/             # rank GPU nodes by VRAM, select the largest
   model_serving/        # auto-fit, storage resolution, HF->S3 staging, KServe/vLLM, OGX
+hack/
+  aws-compact-gpu/      # hack: CREATE a compact AWS cluster, 2 of 3 nodes with GPUs
+  traefik-gateway/      # hack: Traefik Gateway API on its own AWS LB, outside the mesh
 ```
 
 ## Notes

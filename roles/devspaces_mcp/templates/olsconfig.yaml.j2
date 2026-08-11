@@ -1,0 +1,48 @@
+# OpenShift Lightspeed, pointed at the SAME model this role resolved — the plain
+# vLLM Deployment, or the RHOAI InferenceService / OGX install it reused — with
+# MCP tool servers registered so chat answers come from live cluster state.
+apiVersion: ols.openshift.io/v1alpha1
+kind: OLSConfig
+metadata:
+  name: cluster
+spec:
+  llm:
+    providers:
+      - name: {{ lightspeed_provider_name }}
+        # rhoai_vllm speaks vLLM's OpenAI dialect — right for both the raw vLLM
+        # Deployment and a KServe predictor. Alternatives: openai, azure_openai,
+        # watsonx, bam.
+        type: {{ lightspeed_provider_type }}
+        url: "{{ ols_model_url }}"
+        # Required even for an unauthenticated in-cluster endpoint: the operator
+        # rejects a provider with no credentialsSecretRef. The Secret holds a
+        # placeholder `apitoken`.
+        credentialsSecretRef:
+          name: {{ lightspeed_api_secret }}
+        models:
+          - name: {{ ols_model_name }}
+  ols:
+    defaultProvider: {{ lightspeed_provider_name }}
+    defaultModel: {{ ols_model_name }}
+    logLevel: INFO
+{% if ols_mcp_servers | length > 0 %}
+  # MCP support is behind a feature gate — without this the mcpServers block
+  # below is silently ignored and the app-server advertises no tools.
+  featureGates:
+    - MCPServer
+  # NOTE: mcpServers lives at the ROOT of spec, NOT under spec.ols. `oc explain`
+  # is misleading here; the current CRD only accepts it at the top level.
+  mcpServers:
+{% for m in ols_mcp_servers %}
+    - name: {{ m.name }}
+      url: {{ m.url }}
+{% if m.header is defined %}
+      headers:
+        # Forwards the logged-in user's OpenShift bearer token on every MCP call,
+        # so the tool enforces that user's RBAC at the data source.
+        - name: {{ m.header }}
+          valueFrom:
+            type: kubernetes
+{% endif %}
+{% endfor %}
+{% endif %}

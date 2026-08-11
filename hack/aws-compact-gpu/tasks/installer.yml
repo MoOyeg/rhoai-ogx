@@ -1,0 +1,44 @@
+---
+# openshift-install is not baked into the runner image (it is only needed by this
+# hack), so fetch it into the asset mount and cache it there between runs.
+
+- name: Ensure the installer cache directory exists
+  ansible.builtin.file:
+    path: "{{ compact_asset_root }}/bin"
+    state: directory
+    mode: "0755"
+
+- name: Check the cached openshift-install
+  ansible.builtin.command: "{{ compact_installer }} version"
+  register: compact_installer_version
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether the cached installer can be reused
+  ansible.builtin.set_fact:
+    compact_installer_ok: >-
+      {{ compact_installer_version.rc == 0
+         and compact_installer_version.stdout is search('openshift-install\s+' ~ compact_ocp_version ~ '\.')
+         and not (compact_force_installer_download | bool) }}
+
+- name: Download openshift-install ({{ compact_release_channel }})
+  ansible.builtin.unarchive:
+    src: "{{ compact_mirror_base }}/{{ compact_release_channel }}/openshift-install-linux.tar.gz"
+    dest: "{{ compact_asset_root }}/bin"
+    remote_src: true
+  when: not compact_installer_ok
+
+- name: Make the installer executable
+  ansible.builtin.file:
+    path: "{{ compact_installer }}"
+    mode: "0755"
+  when: not compact_installer_ok
+
+- name: Record the installer version
+  ansible.builtin.command: "{{ compact_installer }} version"
+  register: compact_installer_version
+  changed_when: false
+
+- name: Show the installer version
+  ansible.builtin.debug:
+    msg: "{{ compact_installer_version.stdout_lines | first }}"

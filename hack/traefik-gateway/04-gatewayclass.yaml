@@ -1,0 +1,10 @@
+# A NEW GatewayClass, distinct from RHOAI's data-science-gateway-class. The
+# controllerName selects Traefik as the implementation (traefik.io/gateway-controller)
+# instead of OpenShift's Istio controller (openshift.io/gateway-controller/v1), so
+# the two coexist without conflict — each controller only reconciles its own class.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: traefik
+spec:
+  controllerName: traefik.io/gateway-controller

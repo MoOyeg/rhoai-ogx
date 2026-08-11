@@ -1,9 +1,15 @@
 # RHOAI / OGX examples
 
 Concrete, live-validated examples for the features this project enables. All were
-verified on an AWS RHOAI 3.4 cluster (cluster1). Apply them into a data-science
+verified on an AWS RHOAI 3.4 cluster (cluster1) — except
+[`devspaces-mcp-demo/`](devspaces-mcp-demo/), which is built from upstream source
+and product docs and has not yet been run end-to-end. Apply them into a data-science
 project namespace (one with the `opendatahub.io/dashboard: "true"` label) — the
-`ai-examples` project is the shared home for the RAG + pipeline examples.
+`ai-examples` project is the shared home for the AutoRAG + pipeline examples.
+
+For RAG we use Red Hat AI's **AutoRAG** example (the Documents RAG Optimization
+Pipeline) rather than a hand-rolled script — see [`autorag/`](autorag/). The OGX
+Llama-stack server in `ai-examples` is the RAG backend it optimizes against.
 
 | Example | File | What it shows |
 |---|---|---|
@@ -12,20 +18,22 @@ project namespace (one with the `opendatahub.io/dashboard: "true"` label) — th
 | **Elyra** | [`elyra-workbench.yaml`](elyra-workbench.yaml), [`elyra-hello.pipeline`](elyra-hello.pipeline), [`elyra-hello.py`](elyra-hello.py) | A working Elyra workbench (Notebook CR) + a minimal generic pipeline + script. Opens at the gateway (HTTP 200 verified). |
 | **S3 connection** | [`s3-connection.yaml`](s3-connection.yaml) | Noobaa `ObjectBucketClaim` + an `aws-connection-*` data connection (scheme'd endpoint). |
 | **LLM evaluation** | [`llmeval-sample.yaml`](llmeval-sample.yaml) | A TrustyAI `LMEvalJob` (arc_easy on a tiny HF model; + a served-vLLM variant). Enable via `disableLMEval: false`. |
-| **OGX RAG** | [`ogx-rag-docling.py`](ogx-rag-docling.py) | Docling ingestion → sentence-transformers embeddings → inline FAISS → RAG query via the Responses `file_search` tool. |
+| **Dev Spaces + MCP** | [`devspaces-mcp-demo/`](devspaces-mcp-demo/) | **Needs no RHOAI.** [containers/kubernetes-mcp-server](https://github.com/containers/kubernetes-mcp-server) deployed in-cluster (read-only, `cluster-reader`, no Route) and driven from an OpenShift Dev Spaces workspace via the Continue VS Code extension. Ships three deliberately-broken workloads to diagnose. LLM resolves automatically: GPUs → a plain vLLM Deployment (no KServe) → an existing `InferenceService` → any OpenAI-compatible endpoint. Optionally registers the MCP server with OGX and installs OpenShift Lightspeed. |
+| **AutoRAG** | [`autorag/`](autorag/) | Red Hat AI's **Documents RAG Optimization Pipeline** (IBM ai4rag) — runs against the OGX Llama-stack RAG server, explores RAG configs and produces a ranked leaderboard + pattern artifacts. Vendored from [red-hat-ai-examples/examples/autorag](https://github.com/red-hat-data-services/red-hat-ai-examples/tree/main/examples/autorag). See [autorag/README.md](autorag/README.md). |
 
 ## Commands
 
 ```bash
 ./ansible-runner.sh features -e 'rhoai_enabled_features=dashboard,workbenches,pipelines,model_serving,trustyai'
-./ansible-runner.sh ogx -e ogx_enable_rag=true      # OGX server + RAG providers (docling client-side)
+./ansible-runner.sh ogx                              # OGX Llama-stack RAG server (embeddings + Milvus/FAISS vector DB)
 ./ansible-runner.sh ai-playground-example           # find a GPU, serve a fitting model, wire the Gen AI playground
 ./ansible-runner.sh mcp-examples                     # deploy example MCP servers + enable the MCP catalog
+./ansible-runner.sh devspaces-mcp                    # NO RHOAI: Kubernetes MCP server + Dev Spaces + Continue
 ```
 
 `pipelines`, `trustyai`, `user_workload_monitoring`, `model_catalog`, `grafana`
-are features in the catalog; `ogx_enable_rag` adds the embedding + FAISS providers
-to the OGX server.
+are features in the catalog. The OGX server always registers an embedding model +
+vector DB providers, which is the RAG backend the AutoRAG pipeline runs against.
 
 ## Elyra workbench (works headlessly — with the right annotation)
 
@@ -53,8 +61,10 @@ open the Pipeline Editor → drop in `elyra-hello.py` → Run against the
 - **DSPA + Noobaa TLS:** the KFP launcher can't verify Noobaa's service-CA-signed
   S3 cert (`x509: unknown authority`). Use `scheme: http` + port 80 (Noobaa serves
   both), or the `secure: false` externalStorage field.
-- **Model ids are provider-prefixed** on OGX (`sentence-transformers/all-MiniLM-L6-v2`,
-  `vllm-inference/<model>`) — use them exactly as `/v1/models` reports.
+- **Model ids are provider-prefixed** on OGX (`sentence-transformers/ibm-granite/granite-embedding-125m-english`,
+  `vllm-inference/<model>`) — use them exactly as `/v1/models` reports. The embedding
+  model matches the Gen AI playground's hardcoded default (768-dim) so its "Create
+  vector store" works; a different id yields `Model '<id>' not found`.
 - **NetworkPolicies** guard the DSPA API and the OGX service — reach them via their
   external Routes from arbitrary pods.
 - **S3 endpoints** in a data connection need the `https://` scheme (KServe's boto3

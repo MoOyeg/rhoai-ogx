@@ -1,0 +1,238 @@
+---
+# Resolve everything the install needs before spending money: credentials, a
+# Route53 base domain, and the AZs that actually offer the GPU instance type.
+
+- name: Verify the asset directory is mounted
+  ansible.builtin.stat:
+    path: "{{ compact_asset_root }}"
+  register: compact_asset_root_stat
+
+- name: Fail when the asset mount is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ compact_asset_root }} is not mounted. Run this through
+      './ansible-runner.sh hack-aws-compact-gpu' — it bind-mounts the host asset
+      directory (OGX_ASSET_ROOT, default ./hack/aws-compact-gpu/clusters) and
+      passes AWS credentials into the container.
+  when: not compact_asset_root_stat.stat.exists
+
+- name: Decide what to do with a non-empty asset directory
+  ansible.builtin.import_tasks: asset_dir.yml
+
+- name: Resolve the AWS region from the environment
+  ansible.builtin.set_fact:
+    compact_aws_region: >-
+      {{ lookup('env', 'AWS_REGION')
+         | default(lookup('env', 'AWS_DEFAULT_REGION'), true) | trim }}
+  when: compact_aws_region | length == 0
+
+- name: Fail when no AWS region is set
+  ansible.builtin.fail:
+    msg: >-
+      No AWS region. Pass -e compact_aws_region=us-east-2, or export AWS_REGION
+      before running ansible-runner.sh.
+  when: compact_aws_region | length == 0
+
+- name: Read the pull secret
+  ansible.builtin.slurp:
+    src: "{{ compact_pull_secret_file }}"
+  register: compact_pull_secret_raw
+
+- name: Look for an SSH public key (optional — enables core@ node access)
+  ansible.builtin.stat:
+    path: "{{ compact_ssh_key_file }}"
+  register: compact_ssh_key_stat
+
+- name: Read the SSH public key
+  ansible.builtin.slurp:
+    src: "{{ compact_ssh_key_file }}"
+  register: compact_ssh_key_raw
+  when: compact_ssh_key_stat.stat.exists
+
+- name: Stash the install-config secrets
+  ansible.builtin.set_fact:
+    # Parsed to a mapping here and re-serialised with to_json in the template:
+    # a raw JSON *string* gets coerced back into a dict by set_fact and would then
+    # render as a Python repr (single quotes), which is neither JSON nor valid YAML.
+    # Parsing also flattens a pretty-printed pull secret onto one line.
+    compact_pull_secret: "{{ compact_pull_secret_raw.content | b64decode | from_json }}"
+    compact_ssh_key: >-
+      {{ (compact_ssh_key_raw.content | b64decode | trim)
+         if compact_ssh_key_stat.stat.exists else '' }}
+  no_log: true
+
+# --- AWS discovery ----------------------------------------------------------
+- name: Check whether boto3 is available in the runner image
+  ansible.builtin.command: python3 -c "import boto3"
+  register: compact_boto3_check
+  changed_when: false
+  failed_when: false
+
+- name: Install boto3 (runner images built before this hack shipped without it)
+  ansible.builtin.pip:
+    name: boto3
+    state: present
+  when: compact_boto3_check.rc != 0
+
+- name: Probe AWS for zones, instance shapes, hosted zones and quotas
+  ansible.builtin.command:
+    cmd: >-
+      python3 {{ playbook_dir }}/files/aws_probe.py
+      --region {{ compact_aws_region }}
+      --cpu-type {{ compact_cpu_instance_type }}
+      --gpu-type {{ compact_gpu_instance_type }}
+      --gpu-count {{ compact_gpu_node_count }}
+      --cpu-count {{ compact_control_plane_replicas - compact_gpu_node_count }}
+  register: compact_probe_raw
+  changed_when: false
+  failed_when: false
+
+- name: Fail when the AWS probe itself crashed
+  ansible.builtin.fail:
+    msg: "aws_probe.py failed: {{ compact_probe_raw.stderr | default('') }}"
+  when:
+    - compact_probe_raw.rc != 0
+    - (compact_probe_raw.stdout | trim | length) == 0
+
+- name: Parse the AWS probe
+  ansible.builtin.set_fact:
+    compact_probe: "{{ compact_probe_raw.stdout | from_json }}"
+
+- name: Fail when AWS credentials are not usable
+  ansible.builtin.fail:
+    msg: "{{ compact_probe.error }}"
+  when: compact_probe.error is defined
+
+- name: Show what the probe warned about
+  ansible.builtin.debug:
+    msg: "{{ compact_probe.warnings }}"
+  when: compact_probe.warnings | length > 0
+
+# --- base domain ------------------------------------------------------------
+- name: Use the account's only public hosted zone as the base domain
+  ansible.builtin.set_fact:
+    compact_base_domain: "{{ compact_probe.base_domains[0] }}"
+  when:
+    - compact_base_domain | length == 0
+    - compact_probe.base_domains | length == 1
+
+# Unattended (--yes / -e compact_auto_approve=true): take the first zone rather
+# than blocking on the prompt below. Setting the fact here is what skips it —
+# the prompt's own "compact_base_domain | length == 0" guard then fails.
+- name: Use the first public hosted zone (unattended, several to choose from)
+  ansible.builtin.set_fact:
+    compact_base_domain: "{{ compact_probe.base_domains[0] }}"
+  when:
+    - compact_base_domain | length == 0
+    - compact_probe.base_domains | length > 1
+    - compact_auto_approve | default(false) | bool
+
+- name: Choose the base domain
+  ansible.builtin.pause:
+    prompt: |-
+
+      Route53 public hosted zones in account {{ compact_probe.account }}:
+      {% for domain in compact_probe.base_domains %}
+        {{ loop.index }}) {{ domain }}
+      {% endfor %}
+
+      baseDomain to install under [{{ compact_probe.base_domains[0] }}]
+  register: compact_base_domain_answer
+  when:
+    - compact_base_domain | length == 0
+    - compact_probe.base_domains | length > 1
+
+- name: Record the chosen base domain
+  ansible.builtin.set_fact:
+    compact_base_domain: >-
+      {{ compact_probe.base_domains[compact_base_domain_answer.user_input | int - 1]
+         if (compact_base_domain_answer.user_input | trim) is match('^[0-9]+$')
+         else (compact_base_domain_answer.user_input | trim
+               | default(compact_probe.base_domains[0], true)) }}
+  when:
+    - compact_base_domain_answer is defined
+    - not (compact_base_domain_answer.skipped | default(false))
+
+- name: Fail when there is no base domain to install under
+  ansible.builtin.fail:
+    msg: >-
+      No Route53 public hosted zone found in {{ compact_aws_region }}'s account and
+      none supplied. Create one, or pass -e compact_base_domain=example.com.
+  when: compact_base_domain | length == 0
+
+# --- availability zones -----------------------------------------------------
+- name: Work out which AZs offer each instance type
+  ansible.builtin.set_fact:
+    compact_cpu_zones: "{{ compact_probe.zones[compact_cpu_instance_type] | default([]) }}"
+    compact_gpu_zones: >-
+      {{ (compact_probe.zones[compact_gpu_instance_type] | default([]))
+         | select('in', compact_probe.zones[compact_cpu_instance_type] | default([]))
+         | list }}
+  when: compact_zones | length == 0
+
+- name: Fail when no AZ in this region offers the GPU instance type
+  ansible.builtin.fail:
+    msg: >-
+      No availability zone in {{ compact_aws_region }} offers
+      {{ compact_gpu_instance_type }} (alongside {{ compact_cpu_instance_type }}).
+      Pick another region, or another GPU type with
+      -e compact_gpu_instance_type=g5.4xlarge.
+  when:
+    - compact_zones | length == 0
+    - compact_gpu_zones | length == 0
+
+# The installer assigns zones to control-plane machines round-robin over this
+# list, so putting the GPU-capable AZs first makes masters 0..N-1 the GPU ones.
+# When too few AZs carry the GPU type, pin every master into the ones that do.
+- name: Order the control-plane zones, GPU-capable first
+  ansible.builtin.set_fact:
+    compact_zones: >-
+      {{ compact_gpu_zones
+         if compact_gpu_zones | length < compact_gpu_node_count
+         else (compact_gpu_zones[:compact_gpu_node_count]
+               + (compact_cpu_zones
+                  | reject('in', compact_gpu_zones[:compact_gpu_node_count])
+                  | list))[:compact_control_plane_replicas] }}
+  when: compact_zones | length == 0
+
+- name: Warn when the control plane cannot be spread across AZs
+  ansible.builtin.debug:
+    msg: >-
+      Only {{ compact_zones | length }} AZ(s) offer {{ compact_gpu_instance_type }} —
+      all {{ compact_control_plane_replicas }} control-plane nodes will share them.
+      This cluster has no availability-zone redundancy.
+  when: compact_zones | length < compact_control_plane_replicas
+
+# --- plan -------------------------------------------------------------------
+- name: Show the install plan
+  ansible.builtin.debug:
+    msg: |-
+      Compact OpenShift {{ compact_ocp_version }} cluster on AWS
+        cluster        : {{ compact_cluster_name }}.{{ compact_base_domain }}
+        account/region : {{ compact_probe.account }} / {{ compact_aws_region }}
+        zones          : {{ compact_zones | join(', ') }}
+        control plane  : {{ compact_control_plane_replicas }} nodes, schedulable, 0 workers
+        GPU nodes      : {{ compact_gpu_node_count }} x {{ compact_gpu_instance_type }}
+                         {{ compact_gpu_shape }}
+        other node(s)  : {{ compact_control_plane_replicas - compact_gpu_node_count }} x {{ compact_cpu_instance_type }}
+        assets         : {{ compact_asset_root_host }}/{{ compact_cluster_name }}
+  vars:
+    compact_gpu_shape: >-
+      {%- set shape = compact_probe.instance_types[compact_gpu_instance_type] | default({}) -%}
+      {%- if shape.gpus | default([]) | length > 0 -%}
+      ({{ shape.vcpus }} vCPU, {{ shape.memory_gib }} GiB RAM,
+      {{ shape.gpus[0].count }}x {{ shape.gpus[0].manufacturer }} {{ shape.gpus[0].name }}
+      {{ shape.gpus[0].memory_gib }} GB VRAM)
+      {%- else -%}
+      (shape unknown — probe could not read describe_instance_types)
+      {%- endif -%}
+
+- name: Confirm before creating billable AWS resources
+  ansible.builtin.pause:
+    prompt: |-
+
+      This creates real, billable AWS infrastructure (GPU instances are expensive
+      — stop the cluster when you are done with it).
+
+      Press ENTER to install, or Ctrl-C then A to abort
+  when: not (compact_auto_approve | default(false) | bool)

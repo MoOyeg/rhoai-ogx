@@ -1,23 +1,28 @@
-apiVersion: datasciencecluster.opendatahub.io/v1
+# Follows the CRD's STORAGE version (see dsc_api_version). Hardcoding v1 breaks
+# on RHOAI 3.5 the moment a v2-only component such as `ogx` is Managed — the
+# admission webhook then refuses every v1 write to this object.
+apiVersion: {{ dsc_api_version | default('datasciencecluster.opendatahub.io/v1', true) }}
 kind: DataScienceCluster
 metadata:
   name: default-dsc
 spec:
   components:
 {% for c in dsc_valid_components %}
+{# Sub-fields are opt-in per schema: v1's kserve has defaultDeploymentMode +
+   serving, v2 dropped both (3.x is raw-deployment only, no Knative). Setting a
+   field the storage version does not define fails admission. #}
+    {{ c }}:
+      managementState: {{ 'Managed' if c in managed_components else 'Removed' }}
 {% if c == 'kserve' %}
-    kserve:
-      managementState: {{ 'Managed' if 'kserve' in managed_components else 'Removed' }}
+{% if 'defaultDeploymentMode' in (dsc_kserve_props | default([])) %}
       defaultDeploymentMode: RawDeployment
+{% endif %}
+{% if 'serving' in (dsc_kserve_props | default([])) %}
       serving:
         managementState: Removed
         name: knative-serving
-{% elif c == 'modelregistry' %}
-    modelregistry:
-      managementState: {{ 'Managed' if 'modelregistry' in managed_components else 'Removed' }}
-      registriesNamespace: rhoai-model-registries
-{% else %}
-    {{ c }}:
-      managementState: {{ 'Managed' if c in managed_components else 'Removed' }}
+{% endif %}
+{% elif c == 'modelregistry' and 'registriesNamespace' in (dsc_modelregistry_props | default([])) %}
+      registriesNamespace: {{ model_registry_namespace | default('rhoai-model-registries') }}
 {% endif %}
 {% endfor %}

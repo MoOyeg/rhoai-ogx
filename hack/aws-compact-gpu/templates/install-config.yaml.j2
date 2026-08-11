@@ -1,0 +1,48 @@
+apiVersion: v1
+metadata:
+  name: {{ compact_cluster_name }}
+baseDomain: {{ compact_base_domain }}
+# Compact topology: 3 control-plane nodes, no workers. The installer marks the
+# masters schedulable when compute replicas is 0 (re-asserted in the manifests).
+controlPlane:
+  name: master
+  architecture: amd64
+  hyperthreading: Enabled
+  replicas: {{ compact_control_plane_replicas }}
+  platform:
+    aws:
+      # Every master starts uniform here — install-config has no per-machine
+      # knob. tasks/manifests.yml then rewrites {{ compact_gpu_node_count }} of the
+      # generated Machine manifests to {{ compact_gpu_instance_type }}.
+      type: {{ compact_cpu_instance_type }}
+      zones:
+{% for zone in compact_zones %}
+        - {{ zone }}
+{% endfor %}
+      rootVolume:
+        size: {{ compact_root_volume_size }}
+        type: gp3
+compute:
+  - name: worker
+    architecture: amd64
+    hyperthreading: Enabled
+    replicas: {{ compact_worker_replicas }}
+    platform: {}
+networking:
+  networkType: {{ compact_network_type }}
+  machineNetwork:
+    - cidr: {{ compact_machine_cidr }}
+  clusterNetwork:
+    - cidr: {{ compact_cluster_cidr }}
+      hostPrefix: {{ compact_cluster_host_prefix }}
+  serviceNetwork:
+    - {{ compact_service_cidr }}
+platform:
+  aws:
+    region: {{ compact_aws_region }}
+publish: {{ compact_publish }}
+pullSecret: '{{ compact_pull_secret | to_json }}'
+{% if compact_ssh_key | length > 0 %}
+sshKey: |
+  {{ compact_ssh_key }}
+{% endif %}

@@ -1,0 +1,153 @@
+---
+# Tear down the Dev Spaces + Kubernetes MCP demo.
+#
+#   ./ansible-runner.sh devspaces-mcp --destroy
+#
+# By default this removes the MCP server, the vLLM deployment, the sample
+# workloads and the Continue workspace configuration, but LEAVES the Dev Spaces
+# operator and CheCluster alone — other people's workspaces live there. Add
+# -e destroy_devspaces=true to remove Dev Spaces itself.
+- name: Destroy the Dev Spaces + Kubernetes MCP demo
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+  tasks:
+    # The workspace configuration lives in a namespace we do NOT own
+    # (openshift-devspaces), so it must go object by object. Deleting the source
+    # objects makes che-operator garbage-collect the replicas in every user
+    # namespace.
+    - name: Destroy — Continue workspace configuration (by name)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: "{{ item.api }}"
+        kind: "{{ item.kind }}"
+        name: "{{ item.name }}"
+        namespace: "{{ devspaces_mcp_namespace_che }}"
+      loop:
+        - { api: "v1", kind: "ConfigMap", name: "continue-config" }
+        - { api: "v1", kind: "ConfigMap", name: "vscode-editor-configurations" }
+      failed_when: false
+
+    - name: Destroy — MCP server, vLLM and sample workloads (by name)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: "{{ item.api }}"
+        kind: "{{ item.kind }}"
+        name: "{{ item.name }}"
+        namespace: "{{ devspaces_mcp_namespace }}"
+      loop:
+        - { api: "apps/v1", kind: "Deployment", name: "{{ k8s_mcp_name }}" }
+        - { api: "v1", kind: "Service", name: "{{ k8s_mcp_name }}" }
+        - { api: "v1", kind: "ConfigMap", name: "{{ k8s_mcp_name }}-config" }
+        - { api: "v1", kind: "ServiceAccount", name: "{{ k8s_mcp_name }}" }
+        - { api: "networking.k8s.io/v1", kind: "NetworkPolicy", name: "allow-devspaces-workspaces-to-mcp" }
+        - { api: "apps/v1", kind: "Deployment", name: "{{ devspaces_mcp_vllm_name }}" }
+        - { api: "v1", kind: "Service", name: "{{ devspaces_mcp_vllm_name }}" }
+        - { api: "v1", kind: "Secret", name: "{{ devspaces_mcp_vllm_name }}-hf-token" }
+        - { api: "v1", kind: "PersistentVolumeClaim", name: "{{ devspaces_mcp_vllm_name }}-models" }
+        - { api: "apps/v1", kind: "Deployment", name: "inventory-api" }
+        - { api: "apps/v1", kind: "Deployment", name: "payment-api" }
+        - { api: "apps/v1", kind: "Deployment", name: "report-worker" }
+      failed_when: false
+
+    - name: Destroy — the OGX toolgroup registration Job
+      kubernetes.core.k8s:
+        state: absent
+        api_version: batch/v1
+        kind: Job
+        name: register-k8s-mcp-toolgroup
+        namespace: "{{ devspaces_mcp_namespace }}"
+      failed_when: false
+
+    # Lightspeed is opt-in on the way in, so it is opt-in on the way out too:
+    # another team may be using the OLSConfig.
+    - name: Destroy — OpenShift Lightspeed (opt-in only)
+      when: destroy_lightspeed | default(false) | bool
+      block:
+        - name: Destroy — OLSConfig
+          kubernetes.core.k8s:
+            state: absent
+            api_version: ols.openshift.io/v1alpha1
+            kind: OLSConfig
+            name: cluster
+            wait: true
+            wait_timeout: 180
+          failed_when: false
+
+        - name: Destroy — Lightspeed Subscription + placeholder Secret
+          kubernetes.core.k8s:
+            state: absent
+            api_version: "{{ item.api }}"
+            kind: "{{ item.kind }}"
+            name: "{{ item.name }}"
+            namespace: "{{ lightspeed_namespace }}"
+          loop:
+            - { api: "operators.coreos.com/v1alpha1", kind: "Subscription", name: "lightspeed-operator" }
+            - { api: "v1", kind: "Secret", name: "{{ lightspeed_api_secret }}" }
+          failed_when: false
+
+    # Cluster-scoped — deleting the namespace would NOT remove this.
+    - name: Destroy — the {{ k8s_mcp_cluster_role }} binding (cluster-scoped)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: rbac.authorization.k8s.io/v1
+        kind: ClusterRoleBinding
+        name: "{{ k8s_mcp_name }}-{{ k8s_mcp_cluster_role }}"
+      failed_when: false
+
+    # The namespace is ours, but never drop it if someone pointed the demo at a
+    # project shared with the other examples in this repo.
+    - name: Destroy — the MCP namespace (only when dedicated)
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: Namespace
+        name: "{{ devspaces_mcp_namespace }}"
+      when:
+        - devspaces_mcp_delete_namespace | bool
+        - devspaces_mcp_namespace not in [mcp_examples_namespace | default('ai-examples'),
+                                          ogx_namespace | default('ai-examples'),
+                                          serving_namespace | default('ai-examples'),
+                                          'ai-examples']
+      failed_when: false
+
+    - name: Destroy — Dev Spaces itself (opt-in only)
+      when: destroy_devspaces | default(false) | bool
+      block:
+        - name: Destroy — CheCluster
+          kubernetes.core.k8s:
+            state: absent
+            api_version: org.eclipse.che/v2
+            kind: CheCluster
+            name: "{{ devspaces_mcp_checluster_name }}"
+            namespace: "{{ devspaces_mcp_namespace_che }}"
+            wait: true
+            wait_timeout: 300
+          failed_when: false
+
+        - name: Destroy — operator Subscription + the Che namespace
+          kubernetes.core.k8s:
+            state: absent
+            api_version: "{{ item.api }}"
+            kind: "{{ item.kind }}"
+            name: "{{ item.name }}"
+            namespace: "{{ item.ns | default(omit) }}"
+          loop:
+            - api: "operators.coreos.com/v1alpha1"
+              kind: "Subscription"
+              name: "devspaces"
+              ns: "{{ devspaces_mcp_operator_namespace }}"
+            - api: "v1"
+              kind: "Namespace"
+              name: "{{ devspaces_mcp_namespace_che }}"
+          failed_when: false
+
+    - name: Destroy — done
+      ansible.builtin.debug:
+        msg:
+          - "Removed the Kubernetes MCP server, vLLM, the sample workloads and the Continue workspace config."
+          - >-
+            {{ 'Dev Spaces was also removed.' if (destroy_devspaces | default(false) | bool)
+               else 'Dev Spaces was left installed (add -e destroy_devspaces=true to remove it).' }}
+          - "Running workspaces keep their current mounts until they are restarted."

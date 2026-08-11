@@ -24,12 +24,51 @@
       {{ (_dsc_crd.resources[0].spec.versions
           | selectattr('storage', 'equalto', true) | first).schema.openAPIV3Schema.properties.spec.properties.components.properties.keys()
          | list }}
+    # Write through the STORAGE version, not a hardcoded v1. RHOAI 3.5 serves the
+    # DSC at both v1 and v2, but once a v2-only component (ogx) is Managed its
+    # admission webhook rejects EVERY v1 write:
+    #   cannot modify DataScienceCluster using v1 API: v2-only components are
+    #   currently Managed: [ogx]. Use the v2 API instead
+    # So a cluster that already has OGX on cannot be re-run through this role at
+    # all until the apiVersion follows the CRD — which is the same version-aware
+    # rule the component keys above already obey.
+    dsc_api_version: >-
+      {{ _dsc_crd.resources[0].spec.group }}/{{
+         (_dsc_crd.resources[0].spec.versions
+          | selectattr('storage', 'equalto', true) | first).name }}
+    # Sub-field names for the two components whose schema we set more than
+    # managementState on. v1's kserve carries defaultDeploymentMode + serving (the
+    # Knative toggle); v2 dropped BOTH because 3.x serves raw-deployment only, so
+    # emitting them on 3.5 fails admission. Kept as plain lists — the same shape
+    # dsc_valid_components already round-trips through set_fact.
+    dsc_kserve_props: >-
+      {{ ((_dsc_crd.resources[0].spec.versions
+           | selectattr('storage', 'equalto', true) | first)
+          .schema.openAPIV3Schema.properties.spec.properties.components.properties
+          .get('kserve', {}).get('properties', {})) | list }}
+    dsc_modelregistry_props: >-
+      {{ ((_dsc_crd.resources[0].spec.versions
+           | selectattr('storage', 'equalto', true) | first)
+          .schema.openAPIV3Schema.properties.spec.properties.components.properties
+          .get('modelregistry', {}).get('properties', {})) | list }}
 
 - name: DSC — map selected features to supported components
   ansible.builtin.set_fact:
+    # A feature's `components` list is an ORDERED set of alternatives across RHOAI
+    # versions, not a set to enable together. Take the FIRST candidate this
+    # cluster's CRD actually exposes. That matters in 3.5, where the DSC serves
+    # both the new `ogx` key and the legacy `llamastackoperator`: flattening both
+    # would enable two competing operators, and listing the legacy one first
+    # silently keeps you on the old CR (which is how ogxservers.ogx.io went
+    # missing). First-present-wins makes the preference explicit.
     _managed_candidates: >-
-      {{ effective_features | map('extract', rhoai_feature_catalog, 'components')
-         | flatten | unique }}
+      {%- set out = [] -%}
+      {%- for f in effective_features -%}
+        {%- set present = ((rhoai_feature_catalog[f] | default({})).components | default([]))
+                          | select('in', dsc_valid_components) | list -%}
+        {%- if (present | length) > 0 -%}{{ out.append(present[0]) or '' }}{%- endif -%}
+      {%- endfor -%}
+      {{ out | unique | list }}
 
 - name: DSC — compute Managed / Removed component sets
   ansible.builtin.set_fact:
@@ -129,7 +168,12 @@
 
 # --- OGX: Gen AI Playground dashboard flag -----------------------------------
 - name: OGX — enable the Gen AI Playground
-  when: ogx_enabled | bool and (ogx_enable_playground | bool) and 'llamastackoperator' in dsc_valid_components
+  # 3.5 renamed the component llamastackoperator -> ogx. Gating on the old name
+  # alone silently skips the playground flag on 3.5, the version that ships it.
+  when:
+    - ogx_enabled | bool
+    - ogx_enable_playground | bool
+    - (dsc_valid_components | intersect(['ogx', 'llamastackoperator'])) | length > 0
   block:
     - name: OGX — wait for the OdhDashboardConfig to appear
       ansible.builtin.command: >-

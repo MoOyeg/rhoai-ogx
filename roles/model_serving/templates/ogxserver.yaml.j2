@@ -1,0 +1,272 @@
+# OGXServer — the v1beta1 capability that supersedes LlamaStackDistribution.
+#
+# The old CR took a `userConfig` ConfigMap holding a raw llama-stack run.yaml
+# (ogx_run_config.yaml.j2), and we hand-rolled a Route and a NetworkPolicy beside
+# it. OGXServer makes all three declarative: typed providers, typed model
+# registration, and network.externalAccess / network.policy on the CR itself.
+#
+# API: ogx.io/v1beta1 (opendatahub-io/ogx-k8s-operator). Defaults from the Go
+# types: port 8321, container "ogx", label app=ogx, mount /.ogx.
+apiVersion: ogx.io/v1beta1
+kind: OGXServer
+metadata:
+  name: {{ ogx_server_name | default('rhoai-ogx') }}
+  namespace: {{ ogx_namespace }}
+  # Unchanged from the LSD: the Gen AI playground's BFF filters on this exact
+  # label on the server object, so without it the server is Ready but invisible.
+  labels:
+    opendatahub.io/dashboard: "true"
+  annotations:
+    openshift.io/display-name: "{{ ogx_playground_display_name | default('OGX Playground') }}"
+spec:
+  distribution:
+{% if (ogx_distribution_image | default('')) | length > 0 %}
+    image: "{{ ogx_distribution_image }}"
+{% else %}
+    # OGXServer validates this against its own registry: only `rh` and `rh-dev`
+    # exist. `starter` is the upstream llama-stack name and is rejected by the
+    # admission webhook.
+    name: "{{ ogx_distribution_name_ogxserver | default('rh') }}"
+{% endif %}
+
+{% if ogx_use_override_config | default(false) | bool %}
+  # FULL-config mode. The typed spec cannot express vector_stores,
+  # tool_groups, or an embedding model's embedding_dimension, so the Gen AI
+  # playground's vector store fails with "Model 'None' not found" and MCP
+  # servers cannot be attached at all (POST /v1/toolgroups is 404 on this
+  # build). overrideConfig supplies the whole config.yaml instead.
+  #
+  # It is MUTUALLY EXCLUSIVE with providers, resources, storage, disabledAPIs
+  # and baseConfig — the webhook rejects the CR if any of them is also set —
+  # so everything below that would conflict is omitted in this mode.
+  overrideConfig:
+    name: {{ ogx_override_config_cm | default('ogx-override-config') }}
+    key: config.yaml
+{% else %}
+{% if ogx_use_base_config | default(true) | bool %}
+  # Supplies the base config directly instead of letting the operator read OCI
+  # labels off the distribution image — that fetch 401s on 3.5.0-ea.2 because the
+  # reconciler only has its ServiceAccount dockercfg, not the cluster pull secret.
+  baseConfig:
+    name: {{ ogx_base_config_cm | default('ogx-base-config') }}
+    key: config.yaml
+{% endif %}
+
+  providers:
+    inference:
+      remote:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
+        # Replaces the run.yaml remote::vllm provider block. The endpoint is the
+        # KServe raw-deployment predictor; tls verify off because it is in-cluster
+        # HTTP, and apiToken is omitted (the predictor takes no auth).
+        vllm:
+          - id: {{ ogx_inference_provider_id | default('vllm-inference') }}
+            endpoint: "{{ first_model.endpoint }}"
+            maxTokens: {{ ogx_vllm_max_tokens | default(8192) }}
+            network:
+              tls:
+                verify: false
+{% endif %}
+{% if ogx_bedrock_enabled | default(false) | bool %}
+        # Amazon Bedrock as an inference backend. Every credential is a
+        # SecretKeyRef, so nothing sensitive lands in this CR.
+        bedrock:
+          - id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+            region: "{{ ogx_bedrock_region }}"
+{% if (ogx_bedrock_role_arn | default('')) | length > 0 %}
+            # STS web identity (IRSA): the pod's projected ServiceAccount token is
+            # exchanged for role credentials, so there are no long-lived keys.
+            # Preferred on an AWS-hosted cluster; needs the role's trust policy to
+            # accept this cluster's OIDC provider.
+            awsRoleArn: "{{ ogx_bedrock_role_arn }}"
+            awsWebIdentityTokenFile: "{{ ogx_bedrock_web_identity_token_file | default('/var/run/secrets/openshift/serviceaccount/token') }}"
+            awsRoleSessionName: "{{ ogx_bedrock_role_session_name | default('ogx') }}"
+{% elif (ogx_bedrock_api_key_secret | default('')) | length > 0 %}
+            # A Bedrock API key is an IAM service-specific credential for
+            # bedrock.amazonaws.com, sent as a bearer token.
+            apiKey:
+              name: {{ ogx_bedrock_api_key_secret | default('ogx-bedrock-apikey', true) }}
+              key: {{ ogx_bedrock_api_key_field | default('api-key') }}
+{% else %}
+            awsAccessKeyId:
+              name: {{ ogx_bedrock_secret | default('ogx-bedrock-credentials') }}
+              key: {{ ogx_bedrock_access_key_field | default('aws_access_key_id') }}
+            awsSecretAccessKey:
+              name: {{ ogx_bedrock_secret | default('ogx-bedrock-credentials') }}
+              key: {{ ogx_bedrock_secret_key_field | default('aws_secret_access_key') }}
+{% if ogx_bedrock_session_token | default(false) | bool %}
+            awsSessionToken:
+              name: {{ ogx_bedrock_secret | default('ogx-bedrock-credentials') }}
+              key: {{ ogx_bedrock_session_token_field | default('aws_session_token') }}
+{% endif %}
+{% endif %}
+{% if (ogx_bedrock_allowed_models | default([]) | length) > 0 %}
+            allowedModels: {{ ogx_bedrock_allowed_models | to_json }}
+{% endif %}
+{% endif %}
+{% if ogx_openai_enabled | default(false) | bool %}
+        # Any OpenAI-compatible endpoint. Notably this is the simplest way to
+        # reach Bedrock in ANOTHER AWS account: Bedrock exposes an
+        # OpenAI-compatible surface at
+        #   https://bedrock-runtime.<region>.amazonaws.com/v1
+        #   https://bedrock-mantle.<region>.api.aws/v1        (AWS-recommended)
+        # authenticated with a Bedrock API key as a plain bearer token — no
+        # SigV4, no cross-account role, nothing AWS-specific for OGX to do.
+        openai:
+          - id: {{ ogx_openai_provider_id | default('openai-compatible') }}
+            endpoint: "{{ ogx_openai_endpoint }}"
+            apiKey:
+              name: {{ ogx_openai_secret | default('ogx-openai-key', true) }}
+              key: {{ ogx_openai_secret_field | default('api-key') }}
+{% if (ogx_openai_allowed_models | default([]) | length) > 0 %}
+            allowedModels: {{ ogx_openai_allowed_models | to_json }}
+{% endif %}
+{% endif %}
+{% if ogx_enable_rag | default(false) | bool %}
+      inline:
+        # The embedding model in spec.resources.models references this provider by
+        # id; without it the webhook rejects the CR with "references unknown
+        # provider ID". v1beta1 has no typed sentence-transformers provider, so it
+        # goes through Custom with the upstream provider type.
+        custom:
+          - id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+            type: "inline::sentence-transformers"
+            settings:
+              trust_remote_code: true
+
+    vectorIo:
+      inline:
+        # Inline vector_io has no first-class type in v1beta1 — only Custom, whose
+        # `settings` is passed through to the provider config verbatim. This is the
+        # same inline::faiss/milvus config the run.yaml used.
+        custom:
+          - id: {{ ogx_vector_provider_id | default('faiss') }}
+            type: "inline::{{ ogx_vector_provider_id | default('faiss') }}"
+            settings:
+              persistence:
+                backend: kv_default
+                namespace: "vector_io::{{ ogx_vector_provider_id | default('faiss') }}"
+{% endif %}
+{% if ogx_register_mcp_provider | default(true) | bool %}
+
+    toolRuntime:
+      remote:
+        # Declares the MCP provider so toolgroups can be registered against it.
+        # NOTE: this provider carries no endpoint — individual MCP servers are
+        # still bound per-toolgroup via POST /v1/toolgroups with an mcp_endpoint.
+        modelContextProtocol:
+          - id: model-context-protocol
+{% endif %}
+
+  resources:
+    # Typed model registration, replacing the run.yaml `models:` list. Each entry
+    # names the provider that serves it, so vLLM and Bedrock models can coexist
+    # and OGX routes per model.
+    models:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
+      - name: {{ first_model.served_name }}
+        provider: {{ ogx_inference_provider_id | default('vllm-inference') }}
+        modelType: llm
+{% endif %}
+      # Bedrock models are registered in the BASE CONFIG, not here. They need
+      # provider_model_id, which ModelConfig cannot express — and the generator
+      # takes models from spec.resources.models ALONE (providers are merged,
+      # models are not), so anything listed here would replace the base config's
+      # entries and drop provider_model_id, leaving Bedrock to reject the call
+      # with "The provided model identifier is invalid".
+{% if ogx_openai_enabled | default(false) | bool %}
+{% for m in (ogx_openai_models | default([])) %}
+      - name: {{ m }}
+        provider: {{ ogx_openai_provider_id | default('openai-compatible') }}
+        modelType: llm
+{% endfor %}
+{% endif %}
+      # NOTE: the embedding model is deliberately NOT registered here. It needs
+      # embedding_dimension metadata, which spec.resources.models cannot express,
+      # so it lives in the base config ConfigMap instead.
+{% endif %}
+
+  network:
+    port: {{ ogx_server_port | default(8321) }}
+    # Replaces the Route we used to create by hand.
+    externalAccess:
+      enabled: {{ ogx_external_access | default(true) | bool | lower }}
+{% if (ogx_external_hostname | default('')) | length > 0 %}
+      hostname: "{{ ogx_external_hostname }}"
+{% endif %}
+
+  workload:
+    replicas: {{ ogx_replicas | default(1) }}
+    storage:
+      size: {{ ogx_storage_size | default('10Gi') }}
+{% if (ogx_use_override_config | default(false) | bool) and ((ogx_openai_enabled | default(false) | bool) or (ogx_bedrock_enabled | default(false) | bool)) and not (ogx_telemetry_enabled | default(false) | bool) and ((ogx_workload_command | default([]) | length) == 0) %}
+    overrides:
+      # In overrideConfig mode the operator does not parse spec.providers, so it
+      # never wires the provider Secrets into the pod. The run config refers to
+      # these by ${env.*}; they are delivered here by reference, so the
+      # credential still never appears in a ConfigMap or in this CR.
+      env:
+{% if ogx_openai_enabled | default(false) | bool %}
+        - name: OGX_OPENAI_COMPATIBLE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ ogx_openai_secret | default('ogx-openai-key', true) }}
+              key: {{ ogx_openai_secret_field | default('api-key') }}
+{% endif %}
+{% if ogx_bedrock_enabled | default(false) | bool %}
+        - name: AWS_BEARER_TOKEN_BEDROCK
+          valueFrom:
+            secretKeyRef:
+              name: {{ ogx_bedrock_api_key_secret | default('ogx-bedrock-apikey', true) }}
+              key: {{ ogx_bedrock_api_key_field | default('api-key') }}
+        - name: AWS_REGION
+          value: "{{ ogx_bedrock_region | default('us-east-1') }}"
+{% endif %}
+{% elif (ogx_telemetry_enabled | default(false) | bool) or ((ogx_workload_command | default([]) | length) > 0) %}
+    overrides:
+{% if (ogx_workload_command | default([]) | length) > 0 %}
+      # Escape hatch for OTel AUTO-instrumentation, which is what actually
+      # produces TRACES: the process must be launched under
+      # `opentelemetry-instrument`. That requires the distribution image to ship
+      # opentelemetry-distro + opentelemetry-exporter-otlp — if it does not, the
+      # wrapper is not on PATH and the server will not start. Left empty by
+      # default for exactly that reason; metrics below need no wrapper.
+      command: {{ ogx_workload_command | to_json }}
+{% if (ogx_workload_args | default([]) | length) > 0 %}
+      args: {{ ogx_workload_args | to_json }}
+{% endif %}
+{% endif %}
+{% if ogx_telemetry_enabled | default(false) | bool %}
+      env:
+        # src/ogx/telemetry: OTLP push turns on purely from this being set.
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: "{{ ogx_otlp_endpoint }}"
+        - name: OTEL_EXPORTER_OTLP_PROTOCOL
+          value: "{{ ogx_otlp_protocol | default('http/protobuf') }}"
+        - name: OTEL_SERVICE_NAME
+          value: "{{ ogx_telemetry_service_name | default('ogx-server') }}"
+{% if (ogx_otlp_headers | default('')) | length > 0 %}
+        # MLflow routes incoming OTLP traces to an experiment by header, so
+        # exporting straight to its /v1/traces needs x-mlflow-experiment-id=<id>.
+        - name: OTEL_EXPORTER_OTLP_HEADERS
+          value: "{{ ogx_otlp_headers }}"
+{% endif %}
+{% if ogx_monitoring_enabled | default(true) | bool %}
+        # The Prometheus scrape server binds LOOPBACK by default, which makes it
+        # unreachable from any other pod. Bind it to all interfaces so a
+        # ServiceMonitor can actually reach it.
+        - name: OGX_METRICS_ENDPOINT_ENABLED
+          value: "true"
+        - name: OGX_METRICS_HOST
+          value: "0.0.0.0"
+        - name: OGX_METRICS_PORT
+          value: "{{ ogx_metrics_port | default(9464) }}"
+{% endif %}
+{% endif %}
+{% endif %}
+
+  monitoring:
+    enabled: {{ ogx_monitoring_enabled | default(true) | bool | lower }}
+{% if ogx_monitoring_enabled | default(true) | bool %}
+    metricsPort: {{ ogx_metrics_port | default(9464) }}
+{% endif %}

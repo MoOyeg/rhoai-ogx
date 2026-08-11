@@ -1,0 +1,32 @@
+---
+# Give the demo something real to diagnose. Without this, a fresh cluster has no
+# interesting failures and the agent can only answer "everything is fine".
+
+- name: Sample workload — healthy + ImagePullBackOff + OOMKilled deployments
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'sample_workload.yaml.j2') | from_yaml_all | list }}"
+
+# No rollout wait: two of the three are SUPPOSED to be broken, so
+# `oc rollout status` would (correctly) never return.
+- name: Sample workload — let the failures materialise
+  ansible.builtin.command: >-
+    oc get pods -n {{ devspaces_mcp_namespace }} -l demo=devspaces-mcp
+    -o jsonpath={range .items[*]}{.metadata.name}{"="}{.status.phase}{" "}{end}
+  register: _sample_pods
+  changed_when: false
+  failed_when: false
+  retries: 12
+  delay: 10
+  # Wait until at least one pod has left Pending — image pulls and the first OOM
+  # take a moment, and an empty answer makes for a flat demo.
+  until: "'Running' in (_sample_pods.stdout | default('')) or 'Failed' in (_sample_pods.stdout | default(''))"
+
+- name: Sample workload — deployed
+  ansible.builtin.debug:
+    msg:
+      - "Sample workloads in {{ devspaces_mcp_namespace }} (2 of the 3 are broken on purpose):"
+      - "  inventory-api  — healthy, 2 replicas"
+      - "  payment-api    — ImagePullBackOff (image does not exist)"
+      - "  report-worker  — OOMKilled / CrashLoopBackOff (64Mi limit, allocates past it)"
+      - "  current: {{ _sample_pods.stdout | default('(still starting)') | trim }}"

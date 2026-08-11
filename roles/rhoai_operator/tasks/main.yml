@@ -30,6 +30,7 @@
     rc_pkg: rhods-operator
     rc_catalog: redhat-operators
     rc_override: "{{ rhoai_channel }}"
+    rc_prefer_version: "{{ rhoai_version }}"
   when: not (rhoai_installed | bool)
 
 - name: RHOAI — namespace + OperatorGroup

@@ -1,0 +1,79 @@
+# Test application: two independent whoami backends (traefik/whoami echoes the
+# request path + which instance served it, so path routing is easy to verify).
+# Each listens on :8080 (WHOAMI_PORT_NUMBER) so it runs as a non-root OpenShift uid.
+# Plain Deployments/Services — NO sidecars, NO mesh.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami-foo
+  namespace: demo-app
+  labels: { app: whoami-foo }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: whoami-foo } }
+  template:
+    metadata: { labels: { app: whoami-foo } }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: whoami
+          image: docker.io/traefik/whoami:v1.10
+          env:
+            - { name: WHOAMI_NAME, value: "FOO backend" }
+            - { name: WHOAMI_PORT_NUMBER, value: "8080" }
+          ports: [{ containerPort: 8080, name: http }]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami-foo
+  namespace: demo-app
+spec:
+  selector: { app: whoami-foo }
+  ports: [{ name: http, port: 80, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami-bar
+  namespace: demo-app
+  labels: { app: whoami-bar }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: whoami-bar } }
+  template:
+    metadata: { labels: { app: whoami-bar } }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: whoami
+          image: docker.io/traefik/whoami:v1.10
+          env:
+            - { name: WHOAMI_NAME, value: "BAR backend" }
+            - { name: WHOAMI_PORT_NUMBER, value: "8080" }
+          ports: [{ containerPort: 8080, name: http }]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami-bar
+  namespace: demo-app
+spec:
+  selector: { app: whoami-bar }
+  ports: [{ name: http, port: 80, targetPort: 8080 }]

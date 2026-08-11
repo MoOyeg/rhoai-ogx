@@ -1,0 +1,58 @@
+---
+# Deploy containers/kubernetes-mcp-server: Namespace + SA + ClusterRoleBinding,
+# a config.toml ConfigMap, the Deployment + ClusterIP Service, and a scoped
+# NetworkPolicy. No Route — see mcp_server.yaml.j2 for why.
+
+- name: MCP — endpoint facts
+  ansible.builtin.set_fact:
+    k8s_mcp_base_url: "http://{{ k8s_mcp_name }}.{{ devspaces_mcp_namespace }}.svc.cluster.local:{{ k8s_mcp_port }}"
+    k8s_mcp_url: >-
+      http://{{ k8s_mcp_name }}.{{ devspaces_mcp_namespace }}.svc.cluster.local:{{ k8s_mcp_port }}{{
+        '/mcp' if devspaces_mcp_mcp_transport == 'streamable-http' else '/sse' }}
+
+- name: MCP — Namespace + ServiceAccount + ClusterRoleBinding ({{ k8s_mcp_cluster_role }})
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_rbac.yaml.j2') | from_yaml_all | list }}"
+
+# Checksum the rendered config so a toolset / read_only change actually rolls the
+# pods. The server itself only re-reads config.toml on SIGHUP, so without this
+# the play would report success while the old config stayed live.
+- name: MCP — checksum the rendered server config
+  ansible.builtin.set_fact:
+    mcp_config_checksum: "{{ lookup('template', 'mcp_config.yaml.j2') | hash('sha1') }}"
+
+- name: MCP — server config (ConfigMap, key config.toml)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_config.yaml.j2') | from_yaml }}"
+
+- name: MCP — Deployment + Service
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_server.yaml.j2') | from_yaml_all | list }}"
+
+- name: MCP — allow Dev Spaces workspace namespaces to reach the server
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'mcp_networkpolicy.yaml.j2') | from_yaml }}"
+  when: k8s_mcp_create_networkpolicy | bool
+
+- name: MCP — wait for the rollout
+  ansible.builtin.command: >-
+    oc rollout status deploy/{{ k8s_mcp_name }}
+    -n {{ devspaces_mcp_namespace }} --timeout=300s
+  register: _mcp_rollout
+  changed_when: false
+  failed_when: false
+  retries: 3
+  delay: 10
+  until: _mcp_rollout.rc == 0
+
+- name: MCP — deployed
+  ansible.builtin.debug:
+    msg:
+      - "MCP server: {{ k8s_mcp_url }}  ({{ k8s_mcp_image }}:{{ k8s_mcp_image_tag }})"
+      - "Toolsets: {{ k8s_mcp_toolsets | join(', ') }}   read_only={{ k8s_mcp_read_only }}"
+      - "RBAC: SA {{ devspaces_mcp_namespace }}/{{ k8s_mcp_name }} -> ClusterRole {{ k8s_mcp_cluster_role }}"
+      - "Rollout: {{ 'ready' if _mcp_rollout.rc == 0 else 'still starting — check oc get pods -n ' ~ devspaces_mcp_namespace }}"

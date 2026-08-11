@@ -1,0 +1,38 @@
+---
+# hack — spin up a compact OpenShift cluster on AWS where 2 of the 3 nodes have GPUs.
+#
+#   ./ansible-runner.sh hack-aws-compact-gpu
+#   ./ansible-runner.sh hack-aws-compact-gpu --yes -e compact_cluster_name=ogx1
+#   ./ansible-runner.sh hack-aws-compact-gpu --destroy -e compact_cluster_name=ogx1
+#
+# The rest of this repo installs onto an EXISTING cluster; this hack exists to
+# produce one to install onto. It is deliberately kept out of site.yml.
+#
+# Compact = 3 schedulable control-plane nodes, 0 workers. AWS install-config has a
+# single controlPlane machine pool, so the heterogeneous "2 of 3 have GPUs" shape
+# is produced by rewriting the generated per-master Machine manifests between
+# `create manifests` and `create cluster`, and deactivating the
+# ControlPlaneMachineSet so it does not homogenise them back.
+- name: hack — AWS compact cluster with GPUs on 2 of 3 control-plane nodes
+  hosts: target
+  gather_facts: false
+  vars_files:
+    - vars/main.yml
+  tasks:
+    - name: Resolve credentials, base domain, zones and instance shapes
+      ansible.builtin.import_tasks: tasks/preflight.yml
+
+    - name: Fetch openshift-install
+      ansible.builtin.import_tasks: tasks/installer.yml
+
+    - name: Render install-config.yaml
+      ansible.builtin.import_tasks: tasks/install_config.yml
+
+    - name: Generate manifests and make the control plane heterogeneous
+      ansible.builtin.import_tasks: tasks/manifests.yml
+
+    - name: Create the cluster
+      ansible.builtin.import_tasks: tasks/create_cluster.yml
+
+    - name: Label the GPU nodes and print the handoff
+      ansible.builtin.import_tasks: tasks/post_install.yml

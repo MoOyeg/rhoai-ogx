@@ -1,0 +1,103 @@
+# Base config for OGXServer, supplied via spec.baseConfig.
+#
+# WHY THIS EXISTS: the operator normally resolves its base config from OCI labels
+# on the distribution image (com.ogx.distribution.configs / com.ogx.config.*).
+# On RHOAI 3.5.0-ea.2 that fetch fails with HTTP 401 against registry.redhat.io —
+# the reconciler authenticates with its ServiceAccount dockercfg, which only holds
+# internal-registry credentials, not the cluster's Red Hat pull secret. The CR
+# then sits in phase Failed and no pod is ever created.
+#
+# controllers/configmap_reconciler.go resolveBaseConfig() reads spec.BaseConfig
+# and RETURNS BEFORE touching the OCI resolver, so pointing at this ConfigMap
+# sidesteps the registry call entirely.
+#
+# The operator MERGES this with spec.providers / spec.resources.models, so keep it
+# to the skeleton (version, apis, storage) and let the CR own the providers.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ ogx_base_config_cm | default('ogx-base-config') }}
+  namespace: {{ ogx_namespace }}
+  labels:
+    # REQUIRED. The operator's manager caches ConfigMaps behind a label selector
+    # (WatchLabelKey/WatchLabelValue in controllers/ogxserver_controller.go), and
+    # resolveBaseConfig reads through that cached client. Without this label the
+    # object exists in the API but the reconciler's Get returns NotFound and the
+    # CR fails with "failed to find referenced base ConfigMap" — while
+    # `oc get cm` shows it right there.
+    ogx.io/watch: "true"
+    app.kubernetes.io/managed-by: ogx-operator
+    app.kubernetes.io/instance: {{ ogx_server_name | default('rhoai-ogx') }}
+data:
+  config.yaml: |
+    version: 2
+    image_name: {{ ogx_server_name | default('rhoai-ogx') }}
+    apis:
+      - inference
+      - responses
+      - vector_io
+      - tool_runtime
+      - files
+    registered_resources:
+      models:
+{% if ogx_bedrock_enabled | default(false) | bool %}
+{% for m in (ogx_bedrock_models | default([])) %}
+        # provider_model_id is REQUIRED: OGXServer's spec.resources.models cannot
+        # express it, and without it the operator generates provider_model_id=None,
+        # so Bedrock rejects the call with "The provided model identifier is
+        # invalid". Registering here keeps the mapping explicit.
+        - model_id: {{ m }}
+          provider_id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+          provider_model_id: {{ m }}
+          model_type: llm
+{% endfor %}
+{% endif %}
+{% if ogx_openai_enabled | default(false) | bool %}
+{% for m in (ogx_openai_models | default([])) %}
+        - model_id: {{ m }}
+          provider_id: {{ ogx_openai_provider_id | default('openai-compatible') }}
+          provider_model_id: {{ m }}
+          model_type: llm
+{% endfor %}
+{% endif %}
+{% if ogx_enable_rag | default(false) | bool %}
+        # The embedding model MUST carry embedding_dimension metadata or the
+        # server dies at startup with "Embedding model must have an embedding
+        # dimension in its metadata". OGXServer's spec.resources.models has no
+        # metadata field (only name/provider/contextLength/modelType/quantization),
+        # so it is registered here in the base config instead, which the operator
+        # merges with the CR.
+        - metadata: { embedding_dimension: {{ ogx_embedding_dimension | default(768) }} }
+          model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+          provider_model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          model_type: embedding
+{% endif %}
+    # Providers for the APIs above that the CR's typed spec does not cover. An api
+    # listed with no provider makes the server die at startup with
+    # KeyError: <Api.files: 'files'>. The operator MERGES these with
+    # spec.providers, so inference/vectorIo/toolRuntime stay declarative on the CR
+    # while these supporting inline providers live here.
+    providers:
+      files:
+        - provider_id: meta-reference-files
+          provider_type: inline::localfs
+          config:
+            storage_dir: /tmp/ogx/files
+            metadata_store: { backend: sql_default, table_name: files_metadata }
+      responses:
+        - provider_id: meta-reference
+          provider_type: inline::builtin
+          config:
+            persistence:
+              agent_state: { backend: kv_default, namespace: agents::meta_reference }
+              responses: { backend: sql_default, table_name: agents_responses }
+    storage:
+      backends:
+        kv_default: { type: kv_sqlite, db_path: /tmp/ogx-kv.db }
+        sql_default: { type: sql_sqlite, db_path: /tmp/ogx-sql.db }
+      stores:
+        metadata: { backend: kv_default, namespace: registry }
+        inference: { backend: sql_default, table_name: inference_store }
+        conversations: { backend: sql_default, table_name: conversations }
+        prompts: { backend: kv_default, namespace: prompts }

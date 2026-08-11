@@ -20,18 +20,51 @@
   ansible.builtin.set_fact:
     ogx_crd_present: "{{ _lsd_crd0.rc == 0 }}"
 
-- name: OGX — enable the llamastackoperator component if the CRD is missing
+- name: OGX — enable the OGX component if no server CRD is present
   when: not ogx_crd_present
   block:
-    - name: OGX — patch DataScienceCluster to Manage llamastackoperator
-      ansible.builtin.command: >-
-        oc patch datasciencecluster default-dsc --type=merge
-        -p {{ '{"spec":{"components":{"llamastackoperator":{"managementState":"Managed"}}}}' | quote }}
-      changed_when: true
+    # RHOAI 3.5 renamed this component to `ogx` while still exposing the legacy
+    # `llamastackoperator` key, so patching the legacy one by name would undo the
+    # correct selection the datasciencecluster role just made — and quietly put
+    # the cluster back on the old operator. Patch whichever key this CRD offers,
+    # preferring `ogx`.
+    - name: OGX — which component key does this DSC expose?
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get crd datascienceclusters.datasciencecluster.opendatahub.io -o json 2>/dev/null | python3 -c '
+        import json, sys
+        d = json.load(sys.stdin)
+        keys = set()
+        for v in d["spec"]["versions"]:
+            if not v.get("storage"):
+                continue
+            props = v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+            keys |= set((props.get("components") or {}).get("properties", {}).keys())
+        print("ogx" if "ogx" in keys else ("llamastackoperator" if "llamastackoperator" in keys else ""))
+        '
+      args:
+        executable: /bin/bash
+      register: _ogx_component_key
+      changed_when: false
       failed_when: false
 
-    - name: OGX — wait for the LlamaStackDistribution CRD
-      ansible.builtin.command: oc get crd llamastackdistributions.llamastack.io
+    - name: OGX — patch the DataScienceCluster to Manage it
+      ansible.builtin.command: >-
+        oc patch datasciencecluster default-dsc --type=merge
+        -p {{ ('{"spec":{"components":{"' ~ (_ogx_component_key.stdout | trim)
+               ~ '":{"managementState":"Managed"}}}}') | quote }}
+      changed_when: true
+      failed_when: false
+      when: (_ogx_component_key.stdout | default('') | trim) | length > 0
+
+    # Either operator satisfies the prerequisite; wait for whichever CRD appears.
+    - name: OGX — wait for a server CRD (ogxservers.ogx.io or llamastackdistributions)
+      ansible.builtin.shell: |
+        oc get crd ogxservers.ogx.io >/dev/null 2>&1 && exit 0
+        oc get crd llamastackdistributions.llamastack.io >/dev/null 2>&1 && exit 0
+        exit 1
+      args:
+        executable: /bin/bash
       register: _lsd_crd1
       changed_when: false
       failed_when: false
@@ -54,15 +87,22 @@
       {{ (_ready_models | first) if (_ready_models | length > 0)
          else ((served_models | default([]) | first) if (served_models | default([]) | length > 0) else {}) }}
 
+# With external inference there is no served model to wire to, and that is fine —
+# OGX gets its provider from Bedrock/OpenAI instead.
+- name: OGX — external inference satisfies the model prerequisite
+  ansible.builtin.set_fact:
+    ogx_model_prereq_ok: >-
+      {{ ((first_model | default({}) | length) > 0) or (ogx_external_inference | default(false) | bool) }}
+
 - name: OGX — skip (prereqs not met)
   ansible.builtin.debug:
     msg: >-
-      Skipping OGX server — {{ 'no served model to wire it to' if ((first_model | length) == 0)
+      Skipping OGX server — {{ 'no served model and no external inference provider' if (not (ogx_model_prereq_ok | bool))
       else 'llamastackdistributions CRD not available (run the ogx feature / operators first)' }}.
-  when: (not ogx_crd_present) or ((first_model | length) == 0)
+  when: (not ogx_crd_present) or (not (ogx_model_prereq_ok | bool))
 
 - name: OGX — deploy the externally-available Llama Stack server
-  when: ogx_crd_present and ((first_model | length) > 0)
+  when: ogx_crd_present and (ogx_model_prereq_ok | bool)
   block:
     # The RHOAI operator only accepts its own distribution image (upstream names
     # like "remote-vllm" are rejected). Discover the RH image it advertises.
@@ -83,7 +123,11 @@
       ansible.builtin.set_fact:
         ogx_distribution_image: "{{ _ogx_img.stdout | trim }}"
 
-    - name: OGX — namespace
+    # Ensure the namespace exists (created if dedicated) — no-op if it is the
+    # shared ai-examples project. We deliberately DON'T set a display-name
+    # annotation here so we never clobber an existing project's name; the LSD
+    # object carries the picker display-name instead.
+    - name: OGX — namespace present
       kubernetes.core.k8s:
         state: present
         definition:
@@ -92,20 +136,172 @@
           metadata:
             name: "{{ ogx_namespace }}"
 
+    # Label it a dashboard project so the Gen AI playground offers it in the
+    # project picker. Patch-only (merge) so we touch just this label.
+    - name: OGX — label the namespace as a dashboard project
+      ansible.builtin.command: >-
+        oc label namespace {{ ogx_namespace | quote }}
+        opendatahub.io/dashboard=true --overwrite
+      changed_when: false
+
+    # OGXServer (ogx.io/v1beta1) supersedes LlamaStackDistribution: typed
+    # providers + typed model registration + network.externalAccess replace the
+    # raw run.yaml ConfigMap, the hand-rolled Route and the hand-rolled
+    # NetworkPolicy. Detect it rather than assuming, so one role serves both a
+    # 3.5 cluster and an older one — the same version-aware posture the
+    # datasciencecluster role takes with DSC component keys.
+    - name: OGX — is the OGXServer (ogx.io/v1beta1) CRD present?
+      ansible.builtin.command: oc get crd ogxservers.ogx.io
+      register: _ogxserver_crd
+      changed_when: false
+      failed_when: false
+
+    - name: OGX — choose the server API
+      ansible.builtin.set_fact:
+        ogx_use_ogxserver: >-
+          {{ (ogx_api == 'ogxserver')
+             or ((ogx_api == 'auto') and (_ogxserver_crd.rc == 0)) }}
+
+    - name: OGX — requested OGXServer but the CRD is absent
+      ansible.builtin.fail:
+        msg: >-
+          ogx_api=ogxserver but ogxservers.ogx.io is not registered on this cluster.
+          It ships with the newer llamastackoperator (RHOAI 3.5+). Use
+          -e ogx_api=llamastackdistribution for the legacy API, or -e ogx_api=auto.
+      when:
+        - ogx_api == 'ogxserver'
+        - _ogxserver_crd.rc != 0
+
+    - name: OGX — server API in use
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'OGXServer (ogx.io/v1beta1) — typed providers, built-in external access'
+             if (ogx_use_ogxserver | bool)
+             else 'LlamaStackDistribution (llamastack.io/v1alpha1) — legacy run.yaml userConfig' }}
+
+    # Must run before the server CR is rendered: it sets the ogx_telemetry_*
+    # facts that ogxserver.yaml.j2 turns into spec.workload.overrides.env.
+    - name: OGX — wire telemetry into MLflow
+      ansible.builtin.include_tasks: mlflow_tracing.yml
+      when:
+        - ogx_mlflow_tracing | default('auto') != 'false'
+        - not (ogx_telemetry_enabled | default(false) | bool)
+
     - name: OGX — server run config (ConfigMap; key must be config.yaml)
+      when: not (ogx_use_ogxserver | bool)
       kubernetes.core.k8s:
         state: present
         definition: "{{ lookup('template', 'ogx_run_config.yaml.j2') | from_yaml }}"
 
+    # OGXServer manages its own ingress via spec.network, so this hand-rolled
+    # policy is only needed for the legacy CR.
     - name: OGX — allow the OpenShift router to reach the server
       kubernetes.core.k8s:
         state: present
         definition: "{{ lookup('template', 'ogx_networkpolicy.yaml.j2') | from_yaml }}"
+      when: not (ogx_use_ogxserver | bool)
+
+    # The legacy CR wires inference through VLLM_URL env + a run.yaml remote::vllm
+    # provider — it has no Bedrock/OpenAI provider at all. Bedrock support lives
+    # only on the OGXServer path, so say that plainly rather than dying on an
+    # undefined first_model.endpoint deep inside the template.
+    - name: OGX — legacy CR cannot serve external inference
+      ansible.builtin.fail:
+        msg: >-
+          OGX has no inference source: no GPU-served model, and no external provider.
+          Serve a model on a GPU, or set -e ogx_bedrock_enabled=true.
+      when:
+        - not (ogx_use_ogxserver | bool)
+        - (first_model | default({}) | length) == 0
+        - not (ogx_external_inference | default(false) | bool)
 
     - name: OGX — LlamaStackDistribution (RH image + userConfig -> vLLM)
       kubernetes.core.k8s:
         state: present
         definition: "{{ lookup('template', 'llamastackdistribution.yaml.j2') | from_yaml }}"
+      when: not (ogx_use_ogxserver | bool)
+
+    - name: OGX — base config ConfigMap (bypasses the operator's OCI label fetch)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'ogx_base_config.yaml.j2') | from_yaml }}"
+      when:
+        - ogx_use_ogxserver | bool
+        - ogx_use_base_config | default(true) | bool
+        - not (ogx_use_override_config | default(false) | bool)
+
+    # Full-config mode. The typed spec silently drops vector_stores, tool_groups
+    # and the embedding model's dimension, so RAG and MCP do not work through it
+    # (see the header of ogx_override_config.yaml.j2). This ConfigMap replaces
+    # spec.providers/resources/storage/baseConfig entirely.
+    - name: OGX — override config ConfigMap (full run config)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'ogx_override_config.yaml.j2') | from_yaml }}"
+      when:
+        - ogx_use_ogxserver | bool
+        - ogx_use_override_config | default(false) | bool
+
+    # Switching an EXISTING OGXServer between the typed spec and overrideConfig
+    # needs the old fields removed first. kubernetes.core.k8s does a merge patch,
+    # which never deletes keys merely absent from the new definition, so the CR
+    # would end up carrying BOTH overrideConfig and providers/resources — and the
+    # webhook rejects that combination as mutually exclusive. Null them
+    # explicitly. A JSON-merge-patch null means "delete this key".
+    - name: OGX — drop typed-spec fields when switching to overrideConfig
+      ansible.builtin.command: >-
+        oc patch ogxserver {{ ogx_server_name | default('rhoai-ogx') }}
+        -n {{ ogx_namespace }} --type=merge
+        -p '{"spec":{"providers":null,"resources":null,"storage":null,"disabledAPIs":null,"baseConfig":null}}'
+      register: _ogx_drop_typed
+      changed_when: "'patched' in (_ogx_drop_typed.stdout | default(''))"
+      failed_when: false
+      when:
+        - ogx_use_ogxserver | bool
+        - ogx_use_override_config | default(false) | bool
+
+    - name: OGX — drop overrideConfig when switching back to the typed spec
+      ansible.builtin.command: >-
+        oc patch ogxserver {{ ogx_server_name | default('rhoai-ogx') }}
+        -n {{ ogx_namespace }} --type=merge
+        -p '{"spec":{"overrideConfig":null}}'
+      register: _ogx_drop_override
+      changed_when: "'patched' in (_ogx_drop_override.stdout | default(''))"
+      failed_when: false
+      when:
+        - ogx_use_ogxserver | bool
+        - not (ogx_use_override_config | default(false) | bool)
+
+    - name: OGX — OGXServer (typed providers -> vLLM, built-in external access)
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'ogxserver.yaml.j2') | from_yaml }}"
+      when: ogx_use_ogxserver | bool
+
+    # Unlike the LSD, OGXServer reports a real phase; wait on it before the
+    # rollout check so a provider-config error surfaces as Failed, not a timeout.
+    - name: OGX — wait for OGXServer phase=Ready
+      ansible.builtin.command: >-
+        oc get ogxserver {{ ogx_server_name | default('rhoai-ogx') }}
+        -n {{ ogx_namespace }} -o jsonpath={.status.phase}
+      register: _ogxserver_phase
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: "(_ogxserver_phase.stdout | default('') | trim) in ['Ready', 'Failed']"
+      when: ogx_use_ogxserver | bool
+
+    - name: OGX — OGXServer reported Failed
+      ansible.builtin.fail:
+        msg: >-
+          OGXServer {{ ogx_server_name | default('rhoai-ogx') }} is in phase Failed.
+          Inspect the provider health with:
+          oc get ogxserver {{ ogx_server_name | default('rhoai-ogx') }} -n {{ ogx_namespace }}
+          -o jsonpath='{.status.distributionConfig.providers}'
+      when:
+        - ogx_use_ogxserver | bool
+        - (_ogxserver_phase.stdout | default('') | trim) == 'Failed'
 
     - name: OGX — wait for the Llama Stack server rollout
       ansible.builtin.command: "oc rollout status deploy/rhoai-ogx -n {{ ogx_namespace }} --timeout=300s"
@@ -116,7 +312,9 @@
       delay: 10
       until: _ogx_rollout.rc == 0
 
+    # OGXServer creates its own Route from spec.network.externalAccess.
     - name: OGX — expose via edge-TLS Route
+      when: not (ogx_use_ogxserver | bool)
       kubernetes.core.k8s:
         state: present
         definition:
@@ -143,7 +341,10 @@
     - name: OGX — set endpoint facts
       ansible.builtin.set_fact:
         ogx_endpoint: "https://{{ _ogx_route.stdout | trim }}"
-        ogx_model_id: "vllm-inference/{{ first_model.served_name }}"
+        ogx_model_id: >-
+          {{ ("vllm-inference/" ~ first_model.served_name)
+             if ((first_model | default({}) | length) > 0)
+             else ((ogx_bedrock_models | default([])) + (ogx_openai_models | default([])) + ["(external)"]) | first }}
 
     - name: OGX — wait for the Route to serve the API (200 on /v1/models)
       ansible.builtin.command: >-

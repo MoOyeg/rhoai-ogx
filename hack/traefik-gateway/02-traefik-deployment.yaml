@@ -1,0 +1,66 @@
+# Traefik v3 as a standalone Gateway API data plane (the "ingress", replacing the
+# OpenShift HAProxy router / RHOAI's Istio-Envoy gateway for these routes).
+#
+# - --providers.kubernetesGateway enables the Gateway API provider; Traefik then
+#   reconciles any GatewayClass whose controllerName is traefik.io/gateway-controller.
+# - statusAddress points Traefik at its own LoadBalancer Service so it writes the
+#   AWS LB hostname into Gateway .status.addresses (Gateway becomes PROGRAMMED).
+# - entryPoint `web` is :8000 (non-privileged so it runs as an arbitrary OpenShift
+#   uid); the LB maps :80 -> :8000. The Gateway listener uses port 8000 to match.
+# - OpenShift restricted-v2 compatible: no fixed uid (SCC assigns one), no caps,
+#   no privilege escalation.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: traefik
+  labels:
+    app: traefik
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traefik
+  template:
+    metadata:
+      labels:
+        app: traefik
+    spec:
+      serviceAccountName: traefik
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: traefik
+          image: docker.io/traefik:v3.3
+          args:
+            - --entryPoints.web.address=:8000
+            - --entryPoints.traefik.address=:9000
+            - --ping=true
+            - --api.dashboard=true
+            - --api.insecure=true
+            - --log.level=INFO
+            - --accesslog=true
+            - --providers.kubernetesGateway=true
+            - --providers.kubernetesGateway.statusAddress.service.name=traefik
+            - --providers.kubernetesGateway.statusAddress.service.namespace=traefik
+          ports:
+            - { name: web, containerPort: 8000, protocol: TCP }
+            - { name: traefik, containerPort: 9000, protocol: TCP }
+          readinessProbe:
+            httpGet: { path: /ping, port: 9000 }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /ping, port: 9000 }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]

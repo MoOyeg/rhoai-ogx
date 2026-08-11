@@ -1,0 +1,88 @@
+# Continue reads ~/.continue/config.yaml. Two mechanisms deliver it:
+#   1. the che workspaces-config labels make che-operator replicate this ConfigMap
+#      into EVERY user namespace (labels/annotations survive the sync);
+#   2. the controller.devfile.io/* labels+annotations make the DevWorkspace
+#      Operator automount it into every workspace pod.
+#
+# mount-as: subpath (NOT file) is deliberate. `file` mounts the whole directory
+# read-only, and Continue needs to write its index/session databases into
+# ~/.continue. subpath mounts only this one key:
+#   mountPath = <mount-path>/<key>,  subPath = <key>,  readOnly.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: continue-config
+  namespace: {{ devspaces_mcp_namespace_che }}
+  labels:
+    app.kubernetes.io/part-of: che.eclipse.org
+    app.kubernetes.io/component: workspaces-config
+    controller.devfile.io/mount-to-devworkspace: "true"
+    controller.devfile.io/watch-configmap: "true"
+  annotations:
+    controller.devfile.io/mount-path: "{{ devspaces_mcp_workspace_home }}/.continue"
+    controller.devfile.io/mount-as: subpath
+    controller.devfile.io/mount-access-mode: "0644"
+    # Mount only at workspace START. Without this, creating or updating this
+    # ConfigMap mutates every RUNNING workspace Deployment and restarts them
+    # under the user. The trade: users must restart to pick up a change.
+    controller.devfile.io/mount-on-start: "true"
+data:
+  config.yaml: |
+    name: OpenShift cluster assistant
+    version: 0.0.1
+    schema: v1
+
+{% if dsmcp_llm_backend in ['vllm', 'rhoai', 'openai_compatible'] %}
+    models:
+      - name: {{ dsmcp_llm_model }}
+        provider: {{ dsmcp_llm_provider }}
+        model: {{ dsmcp_llm_model }}
+        apiBase: {{ dsmcp_llm_api_base }}
+{% if dsmcp_llm_backend == 'openai_compatible' and (devspaces_mcp_openai_api_key | length) > 0 %}
+        apiKey: {{ devspaces_mcp_openai_api_key }}
+{% else %}
+        # In-cluster vLLM/KServe run without authN, but Continue's OpenAI-family
+        # providers still require the field to be present.
+        apiKey: not-needed
+{% endif %}
+        roles:
+          - chat
+        # MANDATORY. Continue autodetects tool support from the MODEL NAME, and a
+        # custom --served-model-name is not on its list — without this override
+        # agent mode hides every MCP tool and the demo silently does nothing.
+        capabilities:
+          - tool_use
+        defaultCompletionOptions:
+          temperature: 0.1
+          maxTokens: 4096
+{% else %}
+    # No LLM was resolved when this was generated. Add one and re-run:
+    #   ./ansible-runner.sh devspaces-mcp \
+    #     -e devspaces_mcp_llm_mode=openai_compatible \
+    #     -e devspaces_mcp_openai_base_url=https://.../v1 \
+    #     -e devspaces_mcp_openai_model=<id>
+    models: []
+{% endif %}
+
+    mcpServers:
+      - name: {{ k8s_mcp_name }}
+        type: {{ devspaces_mcp_mcp_transport }}
+        # A ClusterIP Service URL works because Continue's extension host runs
+        # SERVER-SIDE inside the workspace pod, not in the browser.
+        url: {{ k8s_mcp_url }}
+
+{% if devspaces_mcp_continue_agent_rules | bool %}
+    rules:
+      - name: openshift-read-only
+        rule: >-
+          You are connected to an OpenShift cluster through the {{ k8s_mcp_name }} MCP
+          tools. The server runs in READ-ONLY mode bound to the {{ k8s_mcp_cluster_role }}
+          role: you can list, get, describe and read logs, but every write tool is
+          absent — never claim you changed anything. Always call a tool rather than
+          guessing, and always name the namespace an answer came from.
+{% endif %}
+
+    context:
+      - provider: file
+      - provider: code
+      - provider: terminal

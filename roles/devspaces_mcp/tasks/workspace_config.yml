@@ -1,0 +1,61 @@
+---
+# Provision Continue into every Dev Spaces workspace.
+#
+# Everything is created ONCE, in the Che namespace, carrying the che
+# workspaces-config labels (app.kubernetes.io/part-of=che.eclipse.org +
+# app.kubernetes.io/component=workspaces-config). che-operator's
+# WorkspacesConfigReconciler replicates each object into EVERY user namespace,
+# preserving labels and annotations — so the objects that also carry
+# controller.devfile.io/mount-to-devworkspace get automounted into the workspace
+# pods by the DevWorkspace Operator.
+
+- name: Workspace config — the Che namespace must exist
+  ansible.builtin.command: oc get namespace {{ devspaces_mcp_namespace_che }}
+  register: _che_ns
+  changed_when: false
+  failed_when: false
+
+- name: Workspace config — no Dev Spaces installation found
+  ansible.builtin.fail:
+    msg: >-
+      Namespace {{ devspaces_mcp_namespace_che }} does not exist, so there is no
+      Dev Spaces installation to configure. Re-run without
+      -e devspaces_mcp_install_operator=false, or install Dev Spaces first.
+  when: _che_ns.rc != 0
+
+- name: Workspace config — editor configurations (Continue extension + settings)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'editor_configurations.yaml.j2') | from_yaml }}"
+
+- name: Workspace config — Continue config.yaml (model + mcpServers + rules)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'continue_config.yaml.j2') | from_yaml }}"
+
+# Not an error when it returns nothing: user namespaces only exist once someone
+# has started a workspace at least once.
+- name: Workspace config — where the Continue config has been replicated to
+  # Two things this command must get right, both of which fail SILENTLY here
+  # (failed_when: false), leaving the check to always report "not replicated":
+  #  * --field-selector, not `oc get configmap continue-config -A` — naming a
+  #    resource with --all-namespaces is rejected outright.
+  #  * the jsonpath must be single-quoted, or Ansible's command module (shlex)
+  #    splits it at the space in "{range .items[*]}" into two argv entries.
+  ansible.builtin.command: >-
+    oc get configmap -A --field-selector metadata.name=continue-config
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{end}'
+  register: _cc_replicated
+  changed_when: false
+  failed_when: false
+
+- name: Workspace config — provisioned
+  ansible.builtin.debug:
+    msg:
+      - "Editor config:   vscode-editor-configurations -> installs {{ devspaces_mcp_continue_extension_id }}"
+      - "Continue config: continue-config -> {{ devspaces_mcp_workspace_home }}/.continue/config.yaml"
+      - "MCP server:      {{ k8s_mcp_url }}"
+      - >-
+        Replicated into: {{ (_cc_replicated.stdout | default('') | trim)
+                            | default('(no user namespaces yet — none exist until someone starts a workspace)', true) }}
+      - "NOTE: mount-on-start=true, so an already-running workspace must be restarted to pick this up."

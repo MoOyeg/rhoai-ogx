@@ -1,0 +1,26 @@
+---
+# devspaces-mcp — a SELF-CONTAINED, RHOAI-FREE demo of the Kubernetes MCP server.
+#
+# Deploys containers/kubernetes-mcp-server in-cluster (read-only, bound to the
+# built-in cluster-reader ClusterRole, ClusterIP only, NO Route), installs
+# OpenShift Dev Spaces, and provisions the Continue VS Code extension plus its
+# model + MCP configuration into every workspace — so a developer opens a browser
+# IDE and asks the cluster questions in plain English.
+#
+#   ./ansible-runner.sh devspaces-mcp
+#   ./ansible-runner.sh devspaces-mcp -e devspaces_mcp_enable_lightspeed=true
+#   ./ansible-runner.sh devspaces-mcp --destroy
+#
+# MCP supplies TOOLS, not a model, so the role resolves an LLM through a ladder:
+# free GPUs -> a plain vLLM Deployment (no KServe); else a Ready InferenceService
+# if one happens to exist; else any OpenAI-compatible endpoint.
+#
+# Nothing here creates a DataScienceCluster, KServe InferenceService,
+# OdhDashboardConfig or LlamaStackDistribution. It works on a bare OpenShift
+# cluster. See examples/devspaces-mcp-demo/.
+- name: Dev Spaces + Kubernetes MCP server demo
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - devspaces_mcp

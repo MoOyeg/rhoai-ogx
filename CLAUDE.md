@@ -28,7 +28,8 @@
 
 ## File Structure
 - `ansible-runner.sh` — entrypoint: build, install, operators, features, gpu-scan, models,
-  ogx, validate, destroy (`--destroy` guard), run, shell. Mounts `$KUBECONFIG` → `/workspace/.kubeconfig`.
+  ogx, validate, destroy (`--destroy` guard), hack-aws-compact-gpu, run, shell. Mounts
+  `$KUBECONFIG` → `/workspace/.kubeconfig`.
 - `site.yml` imports `operators.yml` → `features.yml` → `models.yml` (facts persist across plays).
 - `tasks/resolve_channel.yml` — shared: resolve an operator's defaultChannel from the
   packagemanifest, filtered by catalog label (redhat-operators vs certified-operators).
@@ -59,6 +60,300 @@ export KUBECONFIG=/path/to/kubeconfig
 ./ansible-runner.sh validate
 ./ansible-runner.sh destroy --destroy         # add -e destroy_operators=true to remove operators too
 ```
+
+## Gen AI Playground discovery (non-obvious)
+- The dashboard **Gen AI Studio** ships as a `gen-ai-ui` sidecar in the `rhods-dashboard`
+  pod, served under `/gen-ai`. Enable the nav with `OdhDashboardConfig.genAiStudio: true`.
+- Its BFF lists servers **per project** with exactly: `List(LlamaStackDistribution,
+  namespace=<project>, labelSelector opendatahub.io/dashboard=true)`. The filter is on a
+  label **on the LlamaStackDistribution object itself** — an unlabeled LSD is invisible in
+  the playground even when `Ready`. The playground's own deploy flow names its server
+  `lsd-genai-playground`; ours is `rhoai-ogx` and works as long as it carries the label.
+- So the LSD needs `opendatahub.io/dashboard: "true"` AND its namespace must be a dashboard
+  project (also `opendatahub.io/dashboard=true`). Both are set by `ogx_distribution.yml` /
+  `llamastackdistribution.yaml.j2`.
+- `ogx_namespace` defaults to **`ai-examples`** (shared with the RAG/pipeline/Elyra/MCP
+  examples) so the playground offers one "AI examples" project holding server + model +
+  examples. `destroy.yml` deletes OGX resources by name and only drops the namespace when
+  dedicated (`-e ogx_delete_namespace=true` and not a shared examples ns).
+- **Playground vector store** needs an embedding model the BFF hardcodes:
+  `sentence-transformers/ibm-granite/granite-embedding-125m-english` (768-dim, see the BFF's
+  `DefaultEmbeddingModel`). `ogx_run_config.yaml.j2` always registers it — a mismatch yields
+  `Model '<id>' not found`. Overridable via `ogx_embedding_*` vars.
+- **Playground model availability**: a model shows "unavailable" unless a Ready
+  `InferenceService` exists **in the selected project**, labeled `opendatahub.io/genai-asset=true`,
+  **named exactly the model id minus its provider prefix** (`AAModel.ModelID == isvc.Name`;
+  the LSD id `vllm-inference/<name>` splits on the first `/`). Production always takes this
+  path — `isCustomLSD` is only true when the BFF has a hardcoded `LlamaStackURL` env. So keep
+  `serving_namespace == ogx_namespace` and the ISVC carries the `genai-asset` label (both set).
+- **Shared-namespace NetworkPolicy trap**: the OGX router-ingress policy
+  (`allow-openshift-ingress-to-ogx`) MUST scope its `podSelector` to the OGX server pods
+  (`app.kubernetes.io/instance: rhoai-ogx`). An empty `podSelector: {}` selects every pod in
+  the project and ingress-isolates them — silently blocking OGX→vLLM predictor traffic
+  (chat times out) and anything else in the shared project.
+
+## hack/aws-compact-gpu — creating a cluster (non-obvious)
+- The only escape from "existing cluster only": creates a **compact** AWS cluster (3
+  schedulable masters, 0 workers) with **GPUs on 2 of the 3**. Needs AWS creds + a pull
+  secret, NOT a kubeconfig — `run_ansible` honours `KUBECONFIG_OPTIONAL=1`, and
+  `prepare_aws_hack` resolves creds on the host (`aws configure export-credentials`, so
+  `~/.aws` is never relabelled) and bind-mounts `$OGX_ASSET_ROOT` (default
+  `hack/aws-compact-gpu/clusters/`, gitignored) at `/assets`. The new cluster's
+  kubeconfig is `<asset root>/<cluster name>/auth/kubeconfig`, and `post_install.yml`
+  copies it to `/workspace/kubeconfig` — the repo root, which `resolve_kubeconfig`
+  falls back to when `$KUBECONFIG` is unset, so the follow-up commands need no
+  export. Any kubeconfig already there is preserved as `kubeconfig.bak`; `destroy.yml`
+  removes the repo-root copy only when its checksum still matches the destroyed
+  cluster's.
+- **install-config cannot express a heterogeneous control plane** — one `controlPlane`
+  machine pool, one instance type. It is done between `create manifests` and
+  `create cluster`, and **two** manifest sets must be patched or the result is silently
+  uniform: `cluster-api/machines/10_inframachine_*-master-N.yaml` (`AWSMachine` — what
+  actually provisions the EC2 instance) **and**
+  `openshift/99_openshift-cluster-api_master-machines-N.yaml` (`Machine` — the in-cluster
+  object that adopts it). They pair on `metadata.name`.
+- The generated **ControlPlaneMachineSet must be set `state: Inactive`**, or the CPMS
+  operator treats the control plane as one uniform pool and rolls the GPU masters back.
+  The trade is no automated control-plane replacement/vertical scaling on that cluster.
+- GPU instance types are not offered in every AZ. `files/aws_probe.py` orders
+  `controlPlane.platform.aws.zones` GPU-capable-first (the installer assigns zones
+  round-robin, so masters 0/1 land on GPU hardware) and checks the G/VT on-demand vCPU
+  quota `L-DB2E81BA` — 0 on fresh accounts, and the usual reason a GPU install stalls.
+- A pull secret read with `slurp | b64decode` must be `from_json`'d into a mapping and
+  re-serialised with `| to_json` in the template: set_fact coerces a JSON *string* back
+  into a dict, which then renders as a Python repr (single quotes) and is neither JSON
+  nor valid YAML.
+- **The asset dir must be empty at the start of every install.** `create cluster` applies
+  all of `<dir>/cluster-api/` verbatim, and only that half of the machine manifests carries
+  the infra ID in its filename (`10_inframachine_<infraID>-master-N.yaml`), so a re-run's
+  files accumulate beside the previous run's instead of overwriting them (the
+  `openshift/99_..._master-machines-N.yaml` counterparts do overwrite). The installer waits
+  on the union; the stale machines have no `Cluster` object, never provision, and the
+  install dies on `failed to provision control-plane machines within 15m0s` — with a healthy
+  control plane already running. `tasks/asset_dir.yml` (imported by preflight) prompts when
+  the dir is non-empty and `install_config.yml` does the wipe. `compact_reset_assets` is
+  intentionally **not** defaulted in `vars/main.yml` — the prompts are guarded by
+  `is not defined`, the repo's usual prompt idiom. A dir holding `metadata.json` needs a
+  typed `discard`, and `--yes` fails there rather than orphaning a live cluster's AWS
+  resources. Leftovers are easy to create: `--destroy` keeps the dir unless
+  `compact_remove_assets=true`.
+- The installer **appends** to `.openshift_install.log` across runs, so a stale dir also
+  yields one log spanning several installs — always check the timestamps before reading it.
+- A `create cluster` that times out on provisioning is not necessarily a dead cluster: the
+  bootstrap+masters keep going on their own. `wait-for bootstrap-complete` → `wait-for
+  install-complete` usually salvages it, but `destroy bootstrap` will NOT work (it needs the
+  ephemeral CAPI `AWSCluster` object, which died with the run) — terminate the
+  `<infraID>-bootstrap` EC2 instance by hand instead.
+
+## Dev Spaces + Kubernetes MCP demo (non-obvious)
+- `./ansible-runner.sh devspaces-mcp` is the one feature in this repo that is **completely
+  RHOAI-free** — no DSC, no KServe, no `OdhDashboardConfig`, no LlamaStack. It deploys
+  `containers/kubernetes-mcp-server` and drives it from Dev Spaces via the Continue
+  extension. `roles/devspaces_mcp/`, `devspaces-mcp{,-destroy}.yml`.
+- Image is `quay.io/containers/kubernetes_mcp_server` — **underscores**;
+  `.../kubernetes-mcp-server` does not exist. The image ENTRYPOINT *is* the binary
+  (`USER 65532`), so the Deployment passes `args:` only — a `command:` breaks it.
+- In its `config.toml`, **`port` is a string** (`port = "8080"`), not an int. The server
+  re-reads config only on **SIGHUP**, so the Deployment carries a checksum annotation of the
+  rendered ConfigMap — without it a `toolsets`/`read_only` edit applies to nothing while the
+  play still reports success.
+- HTTP routes are exactly `/mcp` (streamable-HTTP), `/sse`, `/message`, `/healthz`, `/stats`,
+  `/metrics`. Probe **`/healthz`** — a `GET /mcp` is 405 and would fail a probe. A JSON-RPC
+  POST needs **both** `Accept: application/json, text/event-stream` (json alone → 406) and
+  `protocolVersion: "2025-06-18"`. With `stateless = true` no `Mcp-Session-Id` is needed.
+- `cluster_provider_strategy = "in-cluster"` makes the server use its **own** SA
+  (`cluster-reader`), so an inbound bearer token is ignored — `require_oauth` is off. Hence
+  **no Route**, plus a NetworkPolicy admitting only Dev Spaces user namespaces.
+- Two Dev Spaces mechanisms deliver the config, and they compose because che-operator does
+  **not** strip labels/annotations on sync:
+  1. che-operator's `WorkspacesConfigReconciler` replicates any ConfigMap/Secret in the Che
+     namespace labelled `app.kubernetes.io/part-of: che.eclipse.org` +
+     `app.kubernetes.io/component: workspaces-config` into **every** user namespace.
+     "User namespace" means one **Che itself provisioned for a logged-in user** — the
+     operator's namespace cache keys on the owner-uid/username metadata it stamps, so
+     hand-labelling a namespace with `component: workspaces-namespace` does NOT get it
+     synced (verified live) — there is no way to test replication from the CLI, it needs
+     a real dashboard login. Once a login DID provision `che-<user>-devspaces`, both
+     objects replicated correctly, contents intact — so the mechanism is confirmed.
+  2. DevWorkspace Operator automounts anything also carrying
+     `controller.devfile.io/mount-to-devworkspace` + `watch-secret`/`watch-configmap`.
+  So one object can be both replicated cluster-wide *and* mounted into every workspace pod.
+- `controller.devfile.io/mount-as` must be **`subpath`**, not `file`: `file` mounts the whole
+  directory read-only and Continue cannot write its index/session DBs into `~/.continue`.
+  subpath mounts one key (`mountPath=<path>/<key>`, `subPath=<key>`).
+  `mount-on-start: "true"` avoids restarting every running workspace — the trade is that
+  users must restart to pick a change up.
+- che-code's launcher reads a ConfigMap named exactly **`vscode-editor-configurations`** from
+  `$DEVWORKSPACE_NAMESPACE` (keys `settings.json`/`extensions.json`/`product.json`), and
+  `extensions.autoInstallRecommendations` defaults to **true**, so a recommendation really
+  installs. But it **skips `extensions.json` entirely when the workspace has no
+  `.code-workspace` file** — hence the duplicate `.vscode/extensions.json` in the demo repo.
+- **Continue autodetects tool support from the MODEL NAME.** A custom `--served-model-name` is
+  not on its list, so `capabilities: [tool_use]` in the model block is **mandatory** or agent
+  mode hides every MCP tool. MCP is also **agent-mode only** — not Chat, not Plan.
+- `CheCluster.spec.components.pluginRegistry.openVSXURL: ""` **disables** the marketplace — it
+  does not mean "use the default". For disconnected, point it at a mirror or enable
+  `spec.components.openVSXRegistry.enable`.
+- **A Service named `vllm` breaks vLLM.** Kubernetes injects `<SERVICE_NAME>_PORT`
+  env vars for every Service in the namespace, so `Service/vllm` yields
+  `VLLM_PORT=tcp://172.30.x.x:8000` — and vLLM reads its own `VLLM_PORT` as an int:
+  `ValueError: invalid literal for int() with base 10: 'tcp://...'` -> EngineCore
+  init fails -> CrashLoopBackOff, with the real cause buried ~40 traceback lines
+  above the visible error. The vLLM pod spec therefore sets
+  **`enableServiceLinks: false`**, which kills the whole class of collision rather
+  than just renaming around this one. KServe never hits it (its Service is
+  `<isvc>-predictor`), so it is specific to the raw-Deployment path. Hit live on
+  ogx-compact.
+- The LLM ladder (`resolve_llm.yml`) reuses `gpu_scan` + `model_catalog` (so `tool_parser`
+  comes along free) and serves via a **plain Deployment** — no ServingRuntime/InferenceService.
+  Weights arrive through a **modelcar initContainer** (`registry.redhat.io` is already in the
+  cluster's global pull secret), so no huggingface.co egress. `--enable-auto-tool-choice` +
+  a matching `--tool-call-parser` are load-bearing: without them vLLM returns the tool call as
+  prose and Continue's agent loop stalls.
+- The Dev Spaces Subscription goes in **`openshift-operators`** (it installs AllNamespaces and
+  that namespace already has a cluster-scoped OperatorGroup). An OwnNamespace OperatorGroup
+  would land the CSV in `UnsupportedOperatorGroup/Failed`.
+
+## Operator install order on a shared cluster (learned the hard way)
+- **`openshift-operators` is a shared InstallPlan namespace.** OLM resolves ONE InstallPlan
+  spanning every Subscription in a namespace, and if any participant is `Manual` the whole
+  plan becomes `Manual`. RHOAI installs `servicemeshoperator3` there with Manual approval, so
+  a later `installPlanApproval: Automatic` Subscription in `openshift-operators` silently sits
+  in `UpgradePending` forever. Worse, the shared plan bundled a `servicemeshoperator3`
+  3.1.0 -> 3.3.6 upgrade, so approving it to unblock Dev Spaces would also have rolled
+  `istiod-openshift-gateway` (the cluster's Gateway API ingress). Fix: give an AllNamespaces
+  operator its **own namespace + a global OperatorGroup** (`spec: {}`, no targetNamespaces) —
+  the pattern `openshift-gitops-operator` uses. `devspaces_mcp_operator_namespace` now
+  defaults to `openshift-devspaces-operator` for exactly this reason.
+- **The DSC reports Available before KServe can accept a ServingRuntime.** Creating one in
+  that window dies on `failed calling webhook "servingruntime.kserve-webhook-server.validator":
+  no endpoints available`. A Ready DSC is not sufficient — `roles/model_serving/tasks/main.yml`
+  now waits for `endpoints/kserve-webhook-server-service` to have addresses. This aborted a
+  whole `site.yml` run at play 1, wasting the operators + GPU work behind it.
+- **Reinstalling the NVIDIA driver on a node that already had one** leaves stale
+  `/host-dev-char` symlinks; `nvidia-operator-validator`'s `cuda-validation` init container
+  then hangs and `ClusterPolicy.status.state` stays `notReady` even though the drivers are
+  `2/2 Running` and `nvidia.com/gpu` is allocatable. Deleting the stuck validator pod clears
+  it. The role's 20-min budget is enough for a fresh build but tight for a rebuild.
+
+## How RHOAI surfaces OGX (four independent layers)
+1. `DataScienceCluster.spec.components.llamastackoperator.managementState: Managed` — the
+   toggle. Its `status.components.llamastackoperator.releases[]` is the useful half: it names
+   the reconciled versions (e.g. Llama Stack `v0.7.1`, Llama Stack Operator `v0.9.0`) and the
+   upstream repos.
+2. `llamastackoperators.components.platform.opendatahub.io/default-llamastackoperator` — the
+   per-component CR; its Ready condition separates "asked for" from "actually reconciled".
+   Backed by `deploy/llama-stack-k8s-operator-controller-manager` in the applications ns.
+3. `LlamaStackDistribution` in the user project — the running SERVER. Carries its own pair of
+   versions in `.status` (`llamaStackServerVersion: 0.7.2+rhaiv.0`, `operatorVersion: 0.4.0`),
+   which do NOT match layer 1's numbers: layer 1 is the platform's pinned releases, layer 3 is
+   the running instance.
+4. Dashboard: `OdhDashboardConfig.spec.dashboardConfig.genAiStudio: true` plus a **`gen-ai-ui`
+   sidecar inside the `rhods-dashboard` pod** (served at `/gen-ai`) — Gen AI Studio is not a
+   separate Deployment. It sits alongside `autorag-ui`, `eval-hub-ui`, `maas-ui`, etc.
+   Remember the playground filters on the `opendatahub.io/dashboard=true` label ON the LSD, so
+   a Ready server without it is invisible and looks exactly like "OGX isn't installed".
+
+## RHOAI 3.5: the DataScienceCluster serves v1 AND v2 (learned the hard way)
+- The DSC CRD serves **v1 and v2**, with **v2 as the storage version**. The moment a
+  **v2-only component** (`ogx`, `aigateway`, `aipipelines`, `mlflowoperator`, `sparkoperator`,
+  `trainer`) is `Managed`, the admission webhook **rejects every v1 write**:
+  `cannot modify DataScienceCluster using v1 API: v2-only components are currently Managed: [ogx]`.
+  So a cluster with OGX enabled cannot be re-run through the role until the apply follows the
+  CRD — `dsc_api_version` is derived from the storage version, exactly like `dsc_valid_components`.
+- **v2 dropped `kserve.defaultDeploymentMode` and `kserve.serving`** (3.x is raw-deployment
+  only, no Knative); v1 has both. Setting a field the storage version does not define fails
+  validation, so the template emits them only when `dsc_kserve_props` contains them.
+- The Gen AI playground flag was gated on `'llamastackoperator' in dsc_valid_components` — the
+  **pre-3.5** name — so it silently never fired on 3.5, the version that actually ships it.
+  Gate on the intersection of both names.
+
+## OGXServer: what the typed spec cannot express (verified live)
+- `spec.resources` has **only `models`**, and each model carries only
+  name/provider/contextLength/modelType/quantization. There is **no way** to express
+  `vector_stores`, `registered_resources.tool_groups`, or a model's `metadata.embedding_dimension`.
+- Putting them in `spec.baseConfig` does **not** work: the generator MERGES `providers` but
+  **REPLACES `registered_resources.models`** from `spec.resources` alone. Observed live — the
+  only embedding model that survived was the provider default `nomic-embed-text-v1.5`, not the
+  `granite-embedding-125m-english` the playground BFF hardcodes.
+- Net effect on the playground: `POST /v1/vector_stores` fails with
+  **`{"error":{"message":"Model 'None' not found."}}`** because `vector_stores` is absent entirely.
+- **`spec.overrideConfig` is the only fix** — a FULL config.yaml, mutually exclusive with
+  `providers`, `resources`, `storage`, `disabledAPIs` and `baseConfig`
+  (`ogx_use_override_config`, `ogx_override_config.yaml.j2`). Both it and `baseConfig` need the
+  ConfigMap labelled `ogx.io/watch: "true"` or the operator's cached client returns NotFound
+  while `oc get cm` shows the object.
+- In override mode the operator no longer parses `spec.providers`, so it never wires the
+  provider Secrets in — deliver them via `spec.workload.overrides.env[].valueFrom.secretKeyRef`
+  (supported), never inline.
+- **Switching modes on an EXISTING CR needs the old fields nulled first.** `kubernetes.core.k8s`
+  merge-patches, which never deletes keys merely absent from the new definition, so the CR ends
+  up with both and the webhook rejects it as mutually exclusive.
+- **`POST /v1/toolgroups` is gone** on server 1.1.3+rhaiv.0 — 404. Tool connectors are
+  **read-only** (`GET /v1alpha/admin/connectors[/{id}/tools]`, `GET /v1/admin/tools`), so an MCP
+  server can only be attached through the run config (`registered_resources.tool_groups`).
+  A registration Job that treats 404 as non-fatal exits 0 — report the HTTP result, not the rc,
+  or the summary claims a toolgroup that does not exist.
+- The `remote::openai` provider **auto-discovers** every model the endpoint offers (56 from
+  bedrock-mantle), so `/v1/models` is populated even though only one model is registered.
+
+## Ansible/oc traps that fail silently (all hit live)
+- **`ansible.builtin.command` runs the string through `shlex`, which strips inner quotes.** A
+  jsonpath filter containing spaces MUST be wrapped in outer single quotes:
+  `-o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift AI")].status.phase}'`.
+  Without them shlex yields `displayName==Red Hat OpenShift AI` (unquoted) and `oc` dies with
+  `unrecognized identifier`; with `failed_when: false` + `until:` that becomes a **10-minute
+  silent retry loop** per call site. Same for `{range .items[*]}` — the space splits the argv.
+- **`oc get <kind> <name> -A` is rejected**: `a resource cannot be retrieved by name across all
+  namespaces`. Use `oc get <kind> -A --field-selector metadata.name=<name>`.
+- **A skipped task with `register:` still assigns the variable** — to a skip dict with no `.rc`.
+  Re-registering the same name inside a conditional block therefore destroys the outer value and
+  later `when: _x.rc != 0` explodes with `'dict object' has no attribute 'rc'` on precisely the
+  path where the block was skipped. Register to a distinct name and combine with `| default(1)`.
+- **Jinja has no `#` comment syntax.** A YAML comment placed inside a `{{ }}` expression fails
+  with `unexpected char '#'`. Keep prose above the task.
+- **The serving namespace must be `kind: Namespace`, not `project.openshift.io/v1 Project`.**
+  Project is a virtual view over Namespace and its labels are immutable on update, so re-running
+  against an existing namespace dies with
+  `metadata.labels[modelmesh-enabled]: Invalid value: "false": field is immutable, try updating
+  the namespace` — the normal case when `serving_namespace == ogx_namespace`.
+
+## Model serving: the modelcar fallback lies about what it serves
+- Only **`modelcar-llama-3-1-8b-instruct-fp8-dynamic`** actually exists under
+  `registry.redhat.io/rhelai1/` — the catalog's DeepSeek/Qwen slugs have no modelcar there, so
+  `model_storage=modelcar` silently falls back for all of them.
+- The fallback used to swap **only the storageUri**, leaving the requested model's
+  `tool_parser`. That serves Llama weights with `--tool-call-parser=hermes`, and vLLM then
+  returns tool calls as **prose** — OGX, Continue and Lightspeed agent loops all stall with no
+  error. `model_effective_parser` now follows the weights actually loaded.
+- Prefer serving the model whose modelcar exists under its **true name**: the ISVC name is the
+  `--served-model-name` and any OGX `INFERENCE_MODEL` must equal it.
+
+## Lightspeed + OGX + the incident MCP (non-obvious)
+- **The OGX server's own NetworkPolicy admits only the same namespace,
+  `redhat-ods-applications` and the router.** Dev Spaces user namespaces and
+  `openshift-lightspeed` are not on that list, so pointing them at OGX yields a silent
+  connection timeout. NetworkPolicies are additive, so `allow-ogx-clients`
+  (`ogx_client_networkpolicy.yaml.j2`) grants the extra callers without fighting the
+  operator-managed policy. Scope its `podSelector` to the OGX pods — never `{}`.
+- **Lightspeed's own app-server NetworkPolicy admits only `openshift-console`,
+  `openshift-monitoring` Prometheus, and the ingress router.** An ad-hoc probe pod in the same
+  namespace cannot reach `:8443` — verify through a Route, not `oc run`.
+- On first boot `lightspeed-service-api` builds a Solr RAG index (~3 min) while its liveness
+  probe allows only 90s, so the container is killed once and **recovers on restart**. A single
+  CrashLoop there is not a misconfiguration.
+- Lightspeed 1.1.2 ships its **own** `openshift-mcp-server`, and the model will generally prefer
+  it over a registered external one (`server_name: "openshift"` in `tool_calls`).
+- The cluster-health (incident) MCP manifests **hardcode `metadata.namespace`**, so they must be
+  applied with **no `-n`** — passing one fails the whole apply with
+  `the namespace from the provided object "..." does not match the namespace "..."`. The server
+  therefore always lands in `coo_namespace` even when COO itself runs elsewhere
+  (`coo_operand_namespace`, discovered at run time).
+- Its **Deployment and Service have different names**: `cluster-health-analyzer-mcp` vs
+  `cluster-health-mcp-server`. Waiting on `deploy/cluster-health-mcp-server` fails against a
+  healthy pod and drops the incident MCP from the OLSConfig for no reason.
+- COO must get its **own namespace + a global OperatorGroup**, not `openshift-operators` — the
+  same shared-InstallPlan trap documented above for Dev Spaces.
 
 ## Known Issues / Gotchas
 - `oc image info` on a modelcar can fail on auth (not just "missing"); modelcar mode then

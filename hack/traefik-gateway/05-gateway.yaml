@@ -1,0 +1,17 @@
+# The Gateway bound to our Traefik class. Its listener port (8000) matches Traefik's
+# `web` entryPoint; the AWS LB exposes it externally on :80. allowedRoutes: All lets
+# HTTPRoutes in any namespace (e.g. demo-app) attach to it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: traefik
+  namespace: traefik
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: web
+      protocol: HTTP
+      port: 8000
+      allowedRoutes:
+        namespaces:
+          from: All

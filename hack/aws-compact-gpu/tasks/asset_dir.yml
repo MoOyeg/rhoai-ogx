@@ -1,0 +1,134 @@
+---
+# --- asset directory --------------------------------------------------------
+# Every install has to start from an EMPTY asset directory. `create cluster`
+# applies all of <dir>/cluster-api/ verbatim, and only that half of the machine
+# manifests carries the infra ID in its filename
+# (cluster-api/machines/10_inframachine_<infraID>-master-N.yaml), so a second run's
+# files pile up beside the first run's instead of replacing them (the
+# openshift/99_..._master-machines-N.yaml counterparts have no infra ID and do
+# overwrite). The installer then waits on the union of both sets; the stale
+# machines have no Cluster object, never provision, and the install dies on
+# "failed to provision control-plane machines within 15m0s" — with a perfectly
+# healthy control plane already running. So: ask, then clear.
+- name: Look for an existing asset directory
+  ansible.builtin.stat:
+    path: "{{ compact_asset_dir }}"
+  register: compact_asset_dir_stat
+
+- name: List what a previous run left in it
+  ansible.builtin.find:
+    paths: "{{ compact_asset_dir }}"
+    file_type: any
+    hidden: true
+    recurse: false
+  register: compact_asset_contents
+  when: compact_asset_dir_stat.stat.exists
+
+- name: Check whether that run got as far as installing a cluster
+  ansible.builtin.stat:
+    path: "{{ compact_asset_dir }}/metadata.json"
+  register: compact_existing
+
+- name: Summarise what is in the way
+  ansible.builtin.set_fact:
+    compact_asset_dirty: "{{ (compact_asset_contents.matched | default(0) | int) > 0 }}"
+    compact_asset_listing: >-
+      {{ compact_asset_contents.files | default([]) | map(attribute='path')
+         | map('basename') | sort | join(', ') }}
+
+# metadata.json is the only thing that can drive `openshift-install destroy`, so
+# throwing it away orphans every AWS resource that cluster still holds. That is
+# never a guess to make on the user's behalf: --yes fails here instead.
+- name: Fail when an installed cluster's assets are in the way (unattended)
+  ansible.builtin.fail:
+    msg: >-
+      {{ compact_asset_dir }} still contains metadata.json — a cluster was installed
+      from it and its AWS resources may still be running. Destroy it first
+      ('./ansible-runner.sh hack-aws-compact-gpu --destroy -e
+      compact_cluster_name={{ compact_cluster_name }}'), pick another name with
+      -e compact_cluster_name=<name>, or — only if you know those resources are
+      already gone — discard the assets with -e compact_reset_assets=true.
+  when:
+    - compact_asset_dirty
+    - compact_existing.stat.exists
+    - compact_reset_assets is not defined
+    - compact_auto_approve | default(false) | bool
+
+- name: Ask what to do with the assets of an already-installed cluster
+  ansible.builtin.pause:
+    prompt: |-
+
+      {{ compact_asset_dir }} is not empty:
+
+        {{ compact_asset_listing }}
+
+      metadata.json is among them, so a cluster WAS installed from this directory
+      and its AWS resources may still be running — and billing. Destroying it is
+      the safe move; from another terminal:
+
+        ./ansible-runner.sh hack-aws-compact-gpu --destroy -e compact_cluster_name={{ compact_cluster_name }}
+
+      A new install cannot reuse this directory: the previous run's cluster-api
+      machine manifests would be applied alongside the new ones, and the install
+      would hang for 15 minutes waiting on machines that can never provision.
+
+      Type 'discard' to delete these assets and install anyway — orphaning any AWS
+      resources they still describe — or press ENTER to abort
+  register: compact_reset_answer
+  when:
+    - compact_asset_dirty
+    - compact_existing.stat.exists
+    - compact_reset_assets is not defined
+    - not (compact_auto_approve | default(false) | bool)
+
+- name: Record the answer
+  ansible.builtin.set_fact:
+    compact_reset_assets: >-
+      {{ (compact_reset_answer.user_input | default('') | trim | lower) == 'discard' }}
+  when:
+    - compact_reset_answer is defined
+    - not (compact_reset_answer.skipped | default(false))
+
+# No metadata.json: the previous run never installed anything, so there is nothing
+# to orphan and nothing to destroy first — clearing is the only sane answer, and
+# the prompt is a courtesy in case those files were being kept for a reason.
+- name: Confirm clearing the leftovers of a run that never installed a cluster
+  ansible.builtin.pause:
+    prompt: |-
+
+      {{ compact_asset_dir }} is not empty, but holds no metadata.json — leftovers
+      from a run that never installed a cluster, so there is nothing to destroy:
+
+        {{ compact_asset_listing }}
+
+      They have to go: reusing them would apply the previous run's cluster-api
+      machine manifests alongside this run's and hang the install for 15 minutes.
+
+      Press ENTER to delete them and install, or Ctrl-C then A to abort
+  when:
+    - compact_asset_dirty
+    - not compact_existing.stat.exists
+    - compact_reset_assets is not defined
+    - not (compact_auto_approve | default(false) | bool)
+
+- name: Clear the leftovers of a run that never installed a cluster
+  ansible.builtin.set_fact:
+    compact_reset_assets: true
+  when:
+    - compact_asset_dirty
+    - not compact_existing.stat.exists
+    - compact_reset_assets is not defined
+
+# Covers both "aborted the prompt above" and an explicit -e compact_reset_assets=false.
+- name: Fail when the asset directory is in the way and may not be cleared
+  ansible.builtin.fail:
+    msg: >-
+      {{ compact_asset_dir }} is not empty and its contents may not be discarded, so
+      this install cannot start. {{ 'Destroy that cluster first with
+      ./ansible-runner.sh hack-aws-compact-gpu --destroy -e
+      compact_cluster_name=' ~ compact_cluster_name ~ ', or install'
+      if compact_existing.stat.exists else 'Move the directory aside, or install' }}
+      under another name with -e compact_cluster_name=<name>.
+  when:
+    - compact_asset_dirty
+    - not (compact_reset_assets | default(false) | bool)

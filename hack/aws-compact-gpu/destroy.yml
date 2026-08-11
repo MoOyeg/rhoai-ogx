@@ -1,0 +1,139 @@
+---
+# hack — tear down the AWS compact+GPU cluster created by create.yml.
+#
+#   ./ansible-runner.sh hack-aws-compact-gpu --destroy
+#   ./ansible-runner.sh hack-aws-compact-gpu --destroy -e compact_cluster_name=ogx1 -e compact_remove_assets=true
+#
+# Destruction is driven by <asset dir>/metadata.json, which openshift-install
+# wrote at install time — without it AWS resources can only be cleaned up by hand.
+- name: hack — destroy the AWS compact+GPU cluster
+  hosts: target
+  gather_facts: false
+  vars_files:
+    - vars/main.yml
+  tasks:
+    - name: Require explicit confirmation
+      ansible.builtin.fail:
+        msg: >-
+          Refusing to destroy without confirmation. Re-run with:
+          ./ansible-runner.sh hack-aws-compact-gpu --destroy
+      when: not (force_destroy | default(false) | bool)
+
+    - name: Look for the cluster metadata
+      ansible.builtin.stat:
+        path: "{{ compact_asset_dir }}/metadata.json"
+      register: compact_metadata
+
+    - name: Fail when there is nothing to destroy
+      ansible.builtin.fail:
+        msg: >-
+          {{ compact_asset_dir }}/metadata.json not found — no cluster was installed
+          from this asset directory. Check -e compact_cluster_name=<name>, or that
+          OGX_ASSET_ROOT points at the directory the install used.
+      when: not compact_metadata.stat.exists
+
+    - name: Read the cluster metadata
+      ansible.builtin.slurp:
+        src: "{{ compact_asset_dir }}/metadata.json"
+      register: compact_metadata_raw
+
+    - name: Show what is about to be destroyed
+      ansible.builtin.debug:
+        msg: |-
+          Destroying every AWS resource tagged for infrastructure ID
+          {{ (compact_metadata_raw.content | b64decode | from_json).infraID }}
+          (cluster {{ (compact_metadata_raw.content | b64decode | from_json).clusterName }}).
+
+          Follow along with:
+            tail -f {{ compact_asset_root_host }}/{{ compact_cluster_name }}/.openshift_install.log
+
+    # Captured before the teardown, because the asset-dir copy is one of the things
+    # it takes away — and the repo-root copy has to be recognised as THIS cluster's
+    # before it can safely be removed further down.
+    - name: Check whether the repo-root kubeconfig is this cluster's
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      register: compact_kubeconfig_stats
+      loop:
+        - "{{ compact_asset_dir }}/auth/kubeconfig"
+        - "{{ compact_repo_kubeconfig }}"
+
+    - name: Run the OpenShift installer's destroy
+      ansible.builtin.command:
+        cmd: "{{ compact_installer }} destroy cluster --dir {{ compact_asset_dir }} --log-level=info"
+      async: "{{ compact_install_timeout }}"
+      poll: 0
+      register: compact_destroy_job
+      changed_when: true
+
+    - name: Wait for the teardown to finish
+      ansible.builtin.async_status:
+        jid: "{{ compact_destroy_job.ansible_job_id }}"
+      register: compact_destroy_poll
+      until: compact_destroy_poll.finished
+      retries: "{{ (compact_install_timeout | int // 30) }}"
+      delay: 30
+
+    - name: Fail when the teardown did not complete
+      ansible.builtin.fail:
+        msg: |-
+          openshift-install destroy failed (rc={{ compact_destroy_poll.rc | default('unknown') }}).
+          AWS resources may still exist — re-run this command, and check the log:
+            {{ compact_asset_root_host }}/{{ compact_cluster_name }}/.openshift_install.log
+          {{ compact_destroy_poll.stderr | default('') }}
+      when: compact_destroy_poll.rc | default(1) != 0
+
+    # Leaving it would point every later './ansible-runner.sh <command>' at a cluster
+    # that no longer exists, silently — resolve_kubeconfig picks up <repo>/kubeconfig
+    # whenever $KUBECONFIG is unset. Only this cluster's own copy is removed; a
+    # kubeconfig for anything else is left alone.
+    - name: Remove the destroyed cluster's kubeconfig from the repo root
+      ansible.builtin.file:
+        path: "{{ compact_repo_kubeconfig }}"
+        state: absent
+      register: compact_kubeconfig_removed
+      when:
+        - compact_kubeconfig_stats.results[0].stat.exists
+        - compact_kubeconfig_stats.results[1].stat.exists
+        - compact_kubeconfig_stats.results[0].stat.checksum
+          == compact_kubeconfig_stats.results[1].stat.checksum
+
+    # The AWS resources are gone, so the state that describes them is now stale —
+    # and a re-install that found it would refuse to start (or, for the per-infra-ID
+    # cluster-api machine manifests, silently inherit it). Drop it even when the
+    # directory itself is kept for its log and install-config.yaml.bak.
+    - name: Clear the install state, keeping the log and install-config.yaml.bak
+      ansible.builtin.file:
+        path: "{{ compact_asset_dir }}/{{ item }}"
+        state: absent
+      loop:
+        - metadata.json
+        - cluster-api
+        - manifests
+        - openshift
+        - tls
+        - auth
+        - .clusterapi_output
+        - .openshift_install_state.json
+      when: not (compact_remove_assets | bool)
+
+    - name: Remove the asset directory
+      ansible.builtin.file:
+        path: "{{ compact_asset_dir }}"
+        state: absent
+      when: compact_remove_assets | bool
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: |-
+          Cluster {{ compact_cluster_name }} destroyed.
+          {% if compact_remove_assets | bool %}
+          Asset directory removed.
+          {% else %}
+          Install assets and logs kept at {{ compact_asset_root_host }}/{{ compact_cluster_name }}
+          (pass -e compact_remove_assets=true to delete them).
+          {% endif %}
+          {% if compact_kubeconfig_removed.changed | default(false) %}
+          ./kubeconfig pointed at this cluster and was removed.
+          {% endif %}

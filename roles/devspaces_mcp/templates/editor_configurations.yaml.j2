@@ -1,0 +1,43 @@
+# che-code's launcher (launcher/src/editor-configurations.ts) reads a ConfigMap
+# named EXACTLY `vscode-editor-configurations` out of $DEVWORKSPACE_NAMESPACE and
+# merges settings.json into /checode/remote/data/Machine/settings.json and
+# extensions.json's `recommendations` into the generated .code-workspace file.
+# che-code defaults extensions.autoInstallRecommendations to true, so a
+# recommendation really does INSTALL the extension.
+#
+# It is created once here, in the Che namespace, with the che workspaces-config
+# labels — che-operator's WorkspacesConfigReconciler then replicates it into every
+# user namespace. No DevWorkspace automount labels: this object is read through
+# the API by the launcher, not mounted into the pod.
+#
+# CAVEAT: the launcher skips extensions.json entirely when the workspace has no
+# .code-workspace file (a devfile with no projects). That is why
+# examples/devspaces-mcp-demo/.vscode/extensions.json carries the same
+# recommendation as a second, independent path.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vscode-editor-configurations
+  namespace: {{ devspaces_mcp_namespace_che }}
+  labels:
+    app.kubernetes.io/part-of: che.eclipse.org
+    app.kubernetes.io/component: workspaces-config
+data:
+  extensions.json: |
+    {
+      "recommendations": [
+        "{{ devspaces_mcp_continue_extension_id }}"
+      ]
+    }
+  settings.json: |
+    {
+      "extensions.autoInstallRecommendations": true,
+      "continue.telemetryEnabled": false,
+{% if devspaces_mcp_disable_autocomplete | bool %}
+      "continue.enableTabAutocomplete": false,
+{% endif %}
+{% if devspaces_mcp_pause_indexing | bool %}
+      "continue.pauseCodebaseIndexOnStart": true,
+{% endif %}
+      "continue.enableConsole": true
+    }

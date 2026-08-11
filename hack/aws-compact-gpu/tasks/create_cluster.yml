@@ -1,0 +1,42 @@
+---
+- name: Tell the operator where to watch progress
+  ansible.builtin.debug:
+    msg: |-
+      Installing {{ compact_cluster_name }}.{{ compact_base_domain }} — this takes
+      35-50 minutes. Follow along from another terminal with:
+
+        tail -f {{ compact_asset_root_host }}/{{ compact_cluster_name }}/.openshift_install.log
+
+- name: Run the OpenShift installer
+  ansible.builtin.command:
+    cmd: "{{ compact_installer }} create cluster --dir {{ compact_asset_dir }} --log-level=info"
+  async: "{{ compact_install_timeout }}"
+  poll: 0
+  register: compact_install_job
+  changed_when: true
+
+- name: Wait for bootstrap and install to complete
+  ansible.builtin.async_status:
+    jid: "{{ compact_install_job.ansible_job_id }}"
+  register: compact_install_poll
+  until: compact_install_poll.finished
+  retries: "{{ (compact_install_timeout | int // 30) }}"
+  delay: 30
+
+- name: Read the tail of the installer log
+  ansible.builtin.command: "tail -n 40 {{ compact_asset_dir }}/.openshift_install.log"
+  register: compact_install_log_tail
+  changed_when: false
+  failed_when: false
+  when: compact_install_poll.rc | default(1) != 0
+
+- name: Fail when the install did not complete
+  ansible.builtin.fail:
+    msg: |-
+      openshift-install failed (rc={{ compact_install_poll.rc | default('unknown') }}).
+      Last log lines:
+      {{ compact_install_log_tail.stdout | default(compact_install_poll.stderr | default('')) }}
+
+      The AWS resources it did create are still there — clean them up with:
+        ./ansible-runner.sh hack-aws-compact-gpu --destroy -e compact_cluster_name={{ compact_cluster_name }}
+  when: compact_install_poll.rc | default(1) != 0

@@ -1,13 +1,22 @@
 # The OGX operator creates a NetworkPolicy that only allows same-namespace +
 # redhat-ods-applications ingress, which blocks the OpenShift router (so the Route
 # 503s). This policy additionally allows the ingress routers to reach the server.
+#
+# IMPORTANT: scope the podSelector to the OGX server pods ONLY. An empty
+# podSelector ({}) selects EVERY pod in the namespace and thereby ingress-isolates
+# them all — in a shared project (ogx_namespace == ai-examples) that silently
+# blocks pod-to-pod traffic to the model predictor and other workloads, so the
+# OGX server times out reaching vLLM. Selecting just the server pods keeps the
+# router path open without isolating anything else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-openshift-ingress-to-ogx
   namespace: {{ ogx_namespace }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: rhoai-ogx
   policyTypes: [Ingress]
   ingress:
     - from:

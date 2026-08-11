@@ -1,0 +1,55 @@
+schemaVersion: 2.2.2
+metadata:
+  name: openshift-cluster-chat
+  displayName: Chat with your OpenShift cluster
+  description: >-
+    A Dev Spaces workspace wired to the in-cluster Kubernetes MCP server through
+    the Continue VS Code extension. Ask questions about the live cluster in plain
+    English. No RHOAI required.
+  tags:
+    - MCP
+    - OpenShift
+    - AI
+    - Continue
+components:
+  - name: tooling
+    container:
+      # The Universal Developer Image — oc, kubectl, git, node, python already on
+      # PATH. The MCP server itself does NOT run here: it is a shared in-cluster
+      # Deployment with its own cluster-reader identity, because the workspace
+      # pod's ServiceAccount (<devworkspace-id>-sa) has no cluster-read RBAC.
+      image: registry.redhat.io/devspaces/udi-rhel9:latest
+      memoryLimit: 3Gi
+      memoryRequest: 512Mi
+      cpuLimit: "1"
+      cpuRequest: 100m
+      mountSources: true
+      env:
+        # Continue's config (~/.continue/config.yaml) is automounted here by the
+        # DevWorkspace Operator, from a ConfigMap replicated into this namespace
+        # by che-operator.
+        - name: HOME
+          value: /home/user
+commands:
+  - id: show-continue-config
+    exec:
+      component: tooling
+      workingDir: ${PROJECT_SOURCE}
+      label: "Show the Continue config this workspace picked up"
+      commandLine: |
+        echo "--- ~/.continue/config.yaml ---"
+        cat "$HOME/.continue/config.yaml" 2>/dev/null \
+          || echo "NOT MOUNTED — the cluster admin has not run ./ansible-runner.sh devspaces-mcp, or this workspace started before they did (restart it)."
+  - id: probe-mcp
+    exec:
+      component: tooling
+      workingDir: ${PROJECT_SOURCE}
+      label: "Probe the MCP server directly (JSON-RPC initialize)"
+      commandLine: |
+        URL=$(grep -A3 'mcpServers:' "$HOME/.continue/config.yaml" 2>/dev/null | grep 'url:' | awk '{print $2}')
+        URL=${URL:-http://kubernetes-mcp-server.devspaces-mcp.svc.cluster.local:8080/mcp}
+        echo "POST $URL"
+        curl -sS -X POST "$URL" \
+          -H 'Content-Type: application/json' \
+          -H 'Accept: application/json, text/event-stream' \
+          -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"devfile-probe","version":"1.0"}}}'

@@ -24,6 +24,7 @@ data:
       - files
     providers:
       inference:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
         - provider_id: vllm-inference
           provider_type: remote::vllm
           config:
@@ -31,18 +32,44 @@ data:
             max_tokens: ${env.VLLM_MAX_TOKENS:=8192}
             api_token: ${env.VLLM_API_TOKEN:=fake}
             tls_verify: ${env.VLLM_TLS_VERIFY:=false}
-{% if ogx_enable_rag | default(false) %}
-        # In-process embedding model for RAG (all-MiniLM-L6-v2, 384-dim). No GPU.
-        - provider_id: sentence-transformers
+{% endif %}
+{% if ogx_bedrock_enabled | default(false) | bool %}
+        # Amazon Bedrock. The config is intentionally empty: llama-stack's bedrock
+        # provider builds a boto3 client, and boto3 authenticates from the
+        # environment — AWS_BEARER_TOKEN_BEDROCK (a Bedrock API key) is enough, so
+        # no credentials appear in this ConfigMap. Region comes from AWS_REGION.
+        - provider_id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+          provider_type: remote::bedrock
+          config:
+            # llama-stack validates its OWN config field before falling back to
+            # boto3's environment, so the token must be declared here. ${env.*} is
+            # a llama-stack substitution resolved at server start, so the value
+            # still comes from the Secret-backed env var, never this ConfigMap.
+            aws_bearer_token_bedrock: ${env.AWS_BEARER_TOKEN_BEDROCK:=}
+{% endif %}
+        # In-process embedding provider (CPU, no GPU). Loads its model lazily on
+        # first use, so it doesn't affect startup. Always present because the Gen
+        # AI playground's vector-store feature needs a registered embedding model.
+        - provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
           provider_type: inline::sentence-transformers
           config:
             trust_remote_code: true
-{% endif %}
       vector_io:
         - provider_id: faiss
           provider_type: inline::faiss
           config:
             persistence: { backend: kv_default, namespace: vector_io::faiss }
+{% if ogx_enable_rag | default(true) %}
+        # Inline Milvus Lite (SQLite-backed, no external Milvus server) for the
+        # AutoRAG example — Red Hat AI's Documents RAG Optimization Pipeline expects
+        # a milvus-backed Llama-stack RAG server. Config mirrors the RH AutoRAG
+        # llama-stack setup (examples/autorag).
+        - provider_id: milvus
+          provider_type: inline::milvus
+          config:
+            db_path: /tmp/ogx-milvus.db
+            persistence: { backend: kv_default, namespace: vector_io::milvus }
+{% endif %}
       files:
         - provider_id: meta-reference-files
           provider_type: inline::localfs
@@ -73,22 +100,30 @@ data:
         conversations: { backend: sql_default, table_name: conversations }
         prompts: { backend: kv_default, namespace: prompts }
     registered_resources:
-{% if ogx_enable_rag | default(false) %}
       models:
-        - metadata: { embedding_dimension: 384 }
-          model_id: all-MiniLM-L6-v2
-          provider_id: sentence-transformers
-          model_type: embedding
+{% if ogx_bedrock_enabled | default(false) | bool %}
+{% for m in (ogx_bedrock_models | default([])) %}
+        - model_id: {{ m }}
+          provider_id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+          provider_model_id: {{ m }}
+          model_type: llm
+{% endfor %}
 {% endif %}
+        # The embedding model the Gen AI playground defaults to (must match the
+        # gen-ai BFF's DefaultEmbeddingModel: id + dimension). Registered id is
+        # "{{ ogx_embedding_provider_id | default('sentence-transformers') }}/{{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}".
+        - metadata: { embedding_dimension: {{ ogx_embedding_dimension | default(768) }} }
+          model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+          provider_model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          model_type: embedding
       tool_groups:
         - toolgroup_id: builtin::rag
           provider_id: file-search
-{% if ogx_enable_rag | default(false) %}
     vector_stores:
       default_provider_id: faiss
       default_embedding_model:
-        provider_id: sentence-transformers
-        model_id: all-MiniLM-L6-v2
-{% endif %}
+        provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+        model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
     server:
       port: 8321

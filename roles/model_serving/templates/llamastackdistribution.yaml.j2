@@ -3,6 +3,14 @@ kind: LlamaStackDistribution
 metadata:
   name: rhoai-ogx
   namespace: {{ ogx_namespace }}
+  # The Gen AI playground (dashboard genAiStudio) lists LlamaStackDistributions
+  # per-project via the gen-ai BFF's GetOGXServers, which filters on this exact
+  # label on the LSD object. Without it the server is invisible in the playground
+  # even though it is Ready. The namespace must also be a dashboard project.
+  labels:
+    opendatahub.io/dashboard: "true"
+  annotations:
+    openshift.io/display-name: "{{ ogx_playground_display_name | default('OGX Playground') }}"
 spec:
   replicas: 1
   server:
@@ -19,9 +27,22 @@ spec:
     containerSpec:
       port: 8321
       env:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
         # Inference: delegate to the KServe/vLLM model served on the GPU.
         - { name: VLLM_URL, value: "{{ first_model.endpoint }}" }
         - { name: INFERENCE_MODEL, value: "{{ first_model.served_name }}" }
         - { name: VLLM_API_TOKEN, value: "fake" }
         - { name: VLLM_TLS_VERIFY, value: "false" }
         - { name: VLLM_MAX_TOKENS, value: "8192" }
+{% endif %}
+{% if ogx_bedrock_enabled | default(false) | bool %}
+        # boto3 reads AWS_BEARER_TOKEN_BEDROCK directly, so a Bedrock API key is
+        # all the bedrock provider needs — no access keys, no SigV4 signing.
+        - name: AWS_BEARER_TOKEN_BEDROCK
+          valueFrom:
+            secretKeyRef:
+              name: {{ ogx_bedrock_api_key_secret | default('ogx-bedrock-apikey', true) }}
+              key: {{ ogx_bedrock_api_key_field | default('api-key', true) }}
+        - { name: AWS_REGION, value: "{{ ogx_bedrock_region | default('us-east-1') }}" }
+        - { name: AWS_DEFAULT_REGION, value: "{{ ogx_bedrock_region | default('us-east-1') }}" }
+{% endif %}

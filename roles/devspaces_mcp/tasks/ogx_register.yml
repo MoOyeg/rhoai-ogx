@@ -1,0 +1,72 @@
+---
+# Register the Kubernetes MCP server with OGX (the RHOAI Llama Stack server), so
+# its tools appear in the Gen AI playground tool picker alongside the OGX model.
+#
+# Entirely optional and self-skipping: on a cluster with no OGX route there is
+# nothing to register and the RHOAI-free path is unaffected.
+
+- name: OGX — find the OGX route
+  ansible.builtin.command: >-
+    oc get route rhoai-ogx -n {{ ogx_namespace | default('ai-examples') }}
+    -o jsonpath=https://{.spec.host}
+  register: _k8s_mcp_ogx_route
+  changed_when: false
+  failed_when: false
+
+- name: OGX — no OGX server on this cluster; skipping toolgroup registration
+  ansible.builtin.debug:
+    msg: >-
+      No `rhoai-ogx` route in {{ ogx_namespace | default('ai-examples') }} — skipping
+      OGX toolgroup registration. Deploy one with `./ansible-runner.sh ogx` and re-run
+      to expose {{ k8s_mcp_name }} in the Gen AI playground.
+  when: (_k8s_mcp_ogx_route.stdout | default('') | trim) is not match('^https://.+')
+
+- name: OGX — register the MCP server as a toolgroup
+  when: (_k8s_mcp_ogx_route.stdout | default('') | trim) is match('^https://.+')
+  block:
+    - name: OGX — endpoint fact
+      ansible.builtin.set_fact:
+        ogx_endpoint_for_k8s_mcp: "{{ _k8s_mcp_ogx_route.stdout | trim }}"
+
+    # The Job template is immutable, so a re-run has to delete before it creates.
+    - name: OGX — clear any prior registration Job
+      kubernetes.core.k8s:
+        state: absent
+        api_version: batch/v1
+        kind: Job
+        name: register-k8s-mcp-toolgroup
+        namespace: "{{ devspaces_mcp_namespace }}"
+        wait: true
+
+    - name: OGX — launch the toolgroup registration Job
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'register_k8s_mcp_toolgroup.yaml.j2') | from_yaml }}"
+
+    - name: OGX — wait for the registration Job
+      ansible.builtin.command: >-
+        oc wait --for=condition=complete job/register-k8s-mcp-toolgroup
+        -n {{ devspaces_mcp_namespace }} --timeout=240s
+      register: _k8s_mcp_reg
+      changed_when: false
+      failed_when: false
+
+    - name: OGX — registration output
+      ansible.builtin.command: >-
+        oc logs job/register-k8s-mcp-toolgroup -n {{ devspaces_mcp_namespace }} --tail=5
+      register: _k8s_mcp_reg_log
+      changed_when: false
+      failed_when: false
+
+    - name: OGX — toolgroup registered
+      ansible.builtin.debug:
+        msg:
+          - "OGX endpoint: {{ ogx_endpoint_for_k8s_mcp }}"
+          - "Toolgroup:    {{ k8s_mcp_toolgroup_id }} -> {{ k8s_mcp_url }}"
+          # The job exits 0 even when the POST 404s (newer OGX builds dropped the
+          # writable /v1/toolgroups route), so report the HTTP result, not the rc.
+          - >-
+            Result:       {{ 'registered'
+               if ((_k8s_mcp_reg.rc == 0) and ((_k8s_mcp_reg_log.stdout | default('')) is search('REGISTER 2[0-9][0-9]')))
+               else 'NOT registered — the MCP server is deployed and reachable, but OGX has no toolgroup for it' }}
+          - "{{ _k8s_mcp_reg_log.stdout | default('') }}"

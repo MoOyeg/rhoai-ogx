@@ -1,0 +1,262 @@
+---
+# Set up Red Hat AI's AutoRAG example (Documents RAG Optimization Pipeline) against
+# the OGX / Llama Stack RAG server and launch an optimization run.
+
+# --- Preflight: RAG backend + pipeline server + S3 connection ----------------
+- name: AutoRAG — OGX Llama-stack server phase
+  ansible.builtin.command: >-
+    oc get llamastackdistribution rhoai-ogx -n {{ autorag_namespace }} -o jsonpath={.status.phase}
+  register: _lsd
+  changed_when: false
+  failed_when: false
+
+- name: AutoRAG — require a Ready OGX Llama-stack (the RAG backend)
+  ansible.builtin.assert:
+    that: _lsd.stdout == "Ready"
+    fail_msg: >-
+      OGX Llama-stack 'rhoai-ogx' is not Ready in {{ autorag_namespace }}
+      (phase='{{ _lsd.stdout | default('') }}'). Deploy it first:
+      ./ansible-runner.sh ogx   (it registers the inline Milvus vector DB AutoRAG needs).
+
+- name: AutoRAG — DataSciencePipelinesApplication Ready?
+  ansible.builtin.shell: >-
+    oc get datasciencepipelinesapplication {{ autorag_dspa_name }} -n {{ autorag_namespace }}
+    -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status}{end}'
+  args: { executable: /bin/bash }
+  register: _dspa
+  changed_when: false
+  failed_when: false
+
+- name: AutoRAG — require a Ready pipeline server
+  ansible.builtin.assert:
+    that: _dspa.stdout == "True"
+    fail_msg: >-
+      No Ready DataSciencePipelinesApplication '{{ autorag_dspa_name }}' in
+      {{ autorag_namespace }}. Enable the pipelines feature and create a pipeline
+      server (with an S3 connection) first.
+
+- name: AutoRAG — S3 data connection present?
+  ansible.builtin.command: "oc get secret {{ autorag_s3_connection }} -n {{ autorag_namespace }}"
+  register: _s3conn
+  changed_when: false
+  failed_when: false
+
+- name: AutoRAG — require the S3 connection
+  ansible.builtin.assert:
+    that: _s3conn.rc == 0
+    fail_msg: >-
+      S3 connection '{{ autorag_s3_connection }}' not found in {{ autorag_namespace }}.
+      Create an S3 (Noobaa) data connection (see examples/s3-connection.yaml).
+
+# --- Llama-stack connection secret -------------------------------------------
+- name: AutoRAG — Llama-stack connection secret
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'llama_stack_connection.yaml.j2') | from_yaml }}"
+
+# --- Upload the sample data to S3 (in-cluster Job) ---------------------------
+- name: AutoRAG — remove any prior upload Job (Jobs are immutable)
+  kubernetes.core.k8s:
+    state: absent
+    api_version: batch/v1
+    kind: Job
+    name: "{{ autorag_upload_job }}"
+    namespace: "{{ autorag_namespace }}"
+    wait: true
+
+- name: AutoRAG — upload sample data Job
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'upload_sample_data_job.yaml.j2') | from_yaml }}"
+
+- name: AutoRAG — wait for the sample-data upload to complete
+  ansible.builtin.command: >-
+    oc wait --for=condition=complete job/{{ autorag_upload_job }}
+    -n {{ autorag_namespace }} --timeout=240s
+  register: _uploadwait
+  changed_when: false
+  failed_when: _uploadwait.rc != 0
+
+# --- Discover the entitled odh-autorag image for THIS RHOAI version ----------
+# The compiled pipeline pins a digest that may not be published in the entitled
+# registry for the installed RHOAI patch level (manifest unknown -> ImagePullBackOff).
+# Substitute the digest the operator advertises via RELATED_IMAGE_ODH_AUTORAG_IMAGE.
+- name: AutoRAG — discover the operator's odh-autorag image
+  ansible.builtin.shell: >-
+    oc get deploy {{ rhoai_operator_deploy_name }} -n {{ rhoai_operator_namespace }}
+    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="RELATED_IMAGE_ODH_AUTORAG_IMAGE")].value}'
+  args: { executable: /bin/bash }
+  register: _autorag_img
+  changed_when: false
+  failed_when: false
+
+- name: AutoRAG — set image fact
+  ansible.builtin.set_fact:
+    autorag_image: "{{ _autorag_img.stdout | trim }}"
+
+# --- Fetch + patch the compiled pipeline -------------------------------------
+- name: AutoRAG — download the compiled Documents RAG Optimization Pipeline
+  ansible.builtin.get_url:
+    url: "{{ autorag_pipeline_url }}"
+    dest: "{{ autorag_pipeline_file }}"
+    force: true
+    mode: "0644"
+
+- name: AutoRAG — patch the odh-autorag image to the entitled digest
+  ansible.builtin.replace:
+    path: "{{ autorag_pipeline_file }}"
+    regexp: 'registry\.redhat\.io/rhoai/odh-autorag-rhel9@sha256:[a-f0-9]+'
+    replace: "{{ autorag_image }}"
+  when: autorag_image | length > 0
+
+# --- Pipeline API auth (namespace-admin SA token; the DSPA route is oauth-proxied) ---
+- name: AutoRAG — pipeline API service account
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: "{{ autorag_pipeline_sa }}", namespace: "{{ autorag_namespace }}" }
+
+- name: AutoRAG — grant the SA project admin (to pass the DSPA oauth-proxy)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: "{{ autorag_pipeline_sa }}-admin"
+        namespace: "{{ autorag_namespace }}"
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: admin }
+      subjects:
+        - { kind: ServiceAccount, name: "{{ autorag_pipeline_sa }}", namespace: "{{ autorag_namespace }}" }
+
+- name: AutoRAG — mint a pipeline API token
+  ansible.builtin.command: "oc create token {{ autorag_pipeline_sa }} -n {{ autorag_namespace }} --duration=1h"
+  register: _pipetok
+  changed_when: false
+
+- name: AutoRAG — DSPA API route host
+  ansible.builtin.command: "oc get route ds-pipeline-{{ autorag_dspa_name }} -n {{ autorag_namespace }} -o jsonpath={.spec.host}"
+  register: _dspart
+  changed_when: false
+
+- name: AutoRAG — API facts
+  ansible.builtin.set_fact:
+    _pipe_token: "{{ _pipetok.stdout | trim }}"
+    _dspa_api: "https://{{ _dspart.stdout | trim }}"
+
+# --- Import the pipeline (idempotent: reuse if the name already exists) -------
+- name: AutoRAG — list existing pipelines
+  ansible.builtin.uri:
+    url: "{{ _dspa_api }}/apis/v2beta1/pipelines"
+    headers: { Authorization: "Bearer {{ _pipe_token }}" }
+    validate_certs: false
+  register: _pipes
+
+- name: AutoRAG — find an existing copy by name
+  ansible.builtin.set_fact:
+    _existing: "{{ _pipes.json.pipelines | default([]) | selectattr('display_name', 'equalto', autorag_pipeline_name) | list }}"
+
+# Use curl for the multipart upload — the KFP upload handler rejects Ansible's
+# uri form-multipart encoding (HTTP 500), but accepts curl's -F (HTTP 200). Token
+# via env so it isn't exposed in the process args / task output.
+- name: AutoRAG — upload the pipeline
+  when: _existing | length == 0
+  environment:
+    PIPE_TOKEN: "{{ _pipe_token }}"
+  ansible.builtin.shell: >-
+    curl -sk -X POST
+    "{{ _dspa_api }}/apis/v2beta1/pipelines/upload?name={{ autorag_pipeline_name | urlencode }}"
+    -H "Authorization: Bearer $PIPE_TOKEN"
+    -F "uploadfile=@{{ autorag_pipeline_file }}"
+  args: { executable: /bin/bash }
+  register: _upload_raw
+  changed_when: true
+  failed_when: "'pipeline_id' not in (_upload_raw.stdout | default(''))"
+
+- name: AutoRAG — resolve pipeline id
+  ansible.builtin.set_fact:
+    _pipeline_id: >-
+      {{ (_upload_raw.stdout | from_json).pipeline_id
+         if (_existing | length == 0)
+         else _existing[0].pipeline_id }}
+
+- name: AutoRAG — pipeline version id
+  ansible.builtin.uri:
+    url: "{{ _dspa_api }}/apis/v2beta1/pipelines/{{ _pipeline_id }}/versions"
+    headers: { Authorization: "Bearer {{ _pipe_token }}" }
+    validate_certs: false
+  register: _vers
+
+- name: AutoRAG — version fact
+  ansible.builtin.set_fact:
+    _version_id: "{{ _vers.json.pipeline_versions[0].pipeline_version_id }}"
+
+# --- Optionally launch an optimization run -----------------------------------
+- name: AutoRAG — S3 bucket name from the connection
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    oc get secret {{ autorag_s3_connection }} -n {{ autorag_namespace }}
+    -o jsonpath='{.data.AWS_S3_BUCKET}' | base64 -d
+  args: { executable: /bin/bash }
+  register: _bucket
+  changed_when: false
+
+# Auto-discover the generation model from the OGX server (its registered id is
+# vllm-inference/<INFERENCE_MODEL>) when the user didn't pin one.
+- name: AutoRAG — discover the OGX generation model
+  when: (autorag_generation_models | default([]) | length) == 0
+  block:
+    - name: AutoRAG — read the OGX INFERENCE_MODEL
+      ansible.builtin.shell: >-
+        oc get llamastackdistribution rhoai-ogx -n {{ autorag_namespace }}
+        -o jsonpath='{.spec.server.containerSpec.env[?(@.name=="INFERENCE_MODEL")].value}'
+      args: { executable: /bin/bash }
+      register: _infmodel
+      changed_when: false
+
+    - name: AutoRAG — set generation_models from OGX
+      ansible.builtin.set_fact:
+        autorag_generation_models: ["vllm-inference/{{ _infmodel.stdout | trim }}"]
+
+# Render the run body from a JSON template so numeric params stay JSON numbers
+# (KFP rejects a stringified integer for optimization_max_rag_patterns).
+- name: AutoRAG — build the run request body
+  when: autorag_create_run | bool
+  ansible.builtin.template:
+    src: run_request.json.j2
+    dest: /tmp/autorag_run.json
+    mode: "0600"
+
+- name: AutoRAG — create an optimization run
+  when: autorag_create_run | bool
+  environment:
+    PIPE_TOKEN: "{{ _pipe_token }}"
+  ansible.builtin.shell: >-
+    curl -sk -X POST "{{ _dspa_api }}/apis/v2beta1/runs"
+    -H "Authorization: Bearer $PIPE_TOKEN" -H "Content-Type: application/json"
+    -d @/tmp/autorag_run.json
+  args: { executable: /bin/bash }
+  register: _run_raw
+  changed_when: true
+  failed_when: "'run_id' not in (_run_raw.stdout | default(''))"
+
+- name: AutoRAG — run fact
+  when: autorag_create_run | bool
+  ansible.builtin.set_fact:
+    _run: { json: "{{ _run_raw.stdout | from_json }}" }
+
+- name: AutoRAG — summary
+  ansible.builtin.debug:
+    msg:
+      - "AutoRAG pipeline imported: '{{ autorag_pipeline_name }}' (id {{ _pipeline_id }})"
+      - "odh-autorag image: {{ autorag_image | default('(operator digest not found — using pipeline default)') }}"
+      - "Sample data: s3://{{ _bucket.stdout | trim }}/{{ autorag_data_prefix }}/"
+      - "Llama-stack backend: {{ autorag_llama_stack_url }} (vector DB provider: {{ autorag_vector_io_provider }})"
+      - >-
+        {{ ('Run created: ' ~ (_run.json.run_id | default('?')) ~
+        ' — watch it in the dashboard: Data Science Pipelines -> Runs, then open Artifacts for the leaderboard.')
+        if (autorag_create_run | bool)
+        else 'No run created. Launch one from the dashboard (Pipelines / AutoRAG) or re-run with -e autorag_create_run=true.' }}
+      - "Optimization: max_rag_patterns={{ autorag_max_rag_patterns }} (valid 4-20), metric={{ autorag_optimization_metric }}"

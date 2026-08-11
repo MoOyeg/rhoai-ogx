@@ -1,0 +1,187 @@
+# FULL config.yaml for OGXServer, supplied via spec.overrideConfig.
+#
+# WHY THIS EXISTS — the typed spec cannot express three things the Gen AI
+# playground needs, and the failure is silent:
+#
+#  1. `vector_stores.default_embedding_model`. OGXServer's spec has no field for
+#     it, so the generated config omits the whole `vector_stores` block and
+#     POST /v1/vector_stores fails with:
+#         {"error":{"message":"Model 'None' not found."}}
+#     i.e. every "create a vector store" click in the playground errors out.
+#
+#  2. The embedding model's `metadata.embedding_dimension`. spec.resources.models
+#     carries only name/provider/contextLength/modelType/quantization, so a model
+#     registered there has no dimension — and llama-stack refuses to start an
+#     embedding model without one. Registering it in spec.baseConfig does NOT
+#     work either: the generator takes registered_resources.models from
+#     spec.resources ALONE (providers are merged, models are REPLACED), so the
+#     baseConfig entry is dropped. Observed live: the only embedding model that
+#     survived was the provider's own default nomic-embed-text-v1.5, not the
+#     granite-125m the playground BFF hardcodes — so the dimensions disagree too.
+#
+#  3. `registered_resources.tool_groups`. Newer OGX builds serve tool connectors
+#     READ-ONLY (GET /v1alpha/admin/connectors...), and POST /v1/toolgroups is
+#     gone — 404. So an MCP server can no longer be attached over REST at all;
+#     the run config is the only route.
+#
+# spec.overrideConfig is mutually exclusive with providers / resources / storage /
+# disabledAPIs / baseConfig, so when this is in use ogxserver.yaml.j2 emits ONLY
+# distribution, network, workload, monitoring and tls — everything else lives here.
+#
+# `${env.*}` are llama-stack substitutions resolved by the SERVER at start-up, not
+# Jinja. Every credential therefore stays in a Secret and reaches the process via
+# spec.workload.overrides.env[].valueFrom.secretKeyRef — nothing sensitive is ever
+# written into this ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ ogx_override_config_cm | default('ogx-override-config') }}
+  namespace: {{ ogx_namespace }}
+  labels:
+    # REQUIRED. The operator's manager caches ConfigMaps behind a label selector
+    # and reads this through that cached client, so without the label its Get
+    # returns NotFound and the CR fails with "failed to find referenced ConfigMap"
+    # while `oc get cm` shows the object sitting right there.
+    ogx.io/watch: "true"
+    app.kubernetes.io/managed-by: ogx-operator
+    app.kubernetes.io/instance: {{ ogx_server_name | default('rhoai-ogx') }}
+data:
+  config.yaml: |
+    version: 2
+    image_name: {{ ogx_server_name | default('rhoai-ogx') }}
+    apis:
+      - inference
+      - responses
+      - vector_io
+      - tool_runtime
+      - files
+    providers:
+      inference:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
+        # The in-cluster KServe raw-deployment predictor. tls_verify off because
+        # this is plain in-cluster HTTP; the predictor takes no auth.
+        - provider_id: {{ ogx_inference_provider_id | default('vllm-inference') }}
+          provider_type: remote::vllm
+          config:
+            base_url: {{ first_model.endpoint }}
+            max_tokens: {{ ogx_vllm_max_tokens | default(8192) }}
+            api_token: fake
+            tls_verify: false
+{% endif %}
+{% if ogx_openai_enabled | default(false) | bool %}
+        # Any OpenAI-compatible endpoint — including Bedrock's own
+        # https://bedrock-mantle.<region>.api.aws/v1 surface, which takes a
+        # Bedrock API key as a plain bearer token (no SigV4, no cross-account
+        # role). The key arrives as an env var from a Secret.
+        - provider_id: {{ ogx_openai_provider_id | default('openai-compatible') }}
+          provider_type: remote::openai
+          config:
+            base_url: {{ ogx_openai_endpoint }}
+            api_key: ${env.OGX_OPENAI_COMPATIBLE_API_KEY:=}
+{% endif %}
+{% if ogx_bedrock_enabled | default(false) | bool %}
+        - provider_id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+          provider_type: remote::bedrock
+          config:
+            aws_bearer_token_bedrock: ${env.AWS_BEARER_TOKEN_BEDROCK:=}
+{% endif %}
+{% if ogx_enable_rag | default(true) | bool %}
+        # In-process embeddings on CPU. Loads lazily on first use, so it costs
+        # nothing at start-up, and needs no GPU.
+        - provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+          provider_type: inline::sentence-transformers
+          config:
+            trust_remote_code: true
+      vector_io:
+        - provider_id: {{ ogx_vector_provider_id | default('faiss') }}
+          provider_type: inline::{{ ogx_vector_provider_id | default('faiss') }}
+          config:
+            persistence:
+              backend: kv_default
+              namespace: "vector_io::{{ ogx_vector_provider_id | default('faiss') }}"
+{% endif %}
+      files:
+        # An api listed above with no provider makes the server die at start-up
+        # with KeyError: <Api.files: 'files'>.
+        - provider_id: meta-reference-files
+          provider_type: inline::localfs
+          config:
+            storage_dir: /tmp/ogx/files
+            metadata_store: { backend: sql_default, table_name: files_metadata }
+      tool_runtime:
+        - provider_id: model-context-protocol
+          provider_type: remote::model-context-protocol
+          config: {}
+        - provider_id: file-search
+          provider_type: inline::file-search
+          config: {}
+      responses:
+        - provider_id: meta-reference
+          provider_type: inline::builtin
+          config:
+            persistence:
+              agent_state: { backend: kv_default, namespace: agents::meta_reference }
+              responses: { backend: sql_default, table_name: agents_responses }
+    registered_resources:
+      models:
+{% if ogx_enable_vllm_provider | default(true) | bool %}
+        # provider_model_id must equal the vLLM --served-model-name, which the
+        # ServingRuntime fills from the InferenceService name.
+        - model_id: {{ first_model.served_name }}
+          provider_id: {{ ogx_inference_provider_id | default('vllm-inference') }}
+          provider_model_id: {{ first_model.served_name }}
+          model_type: llm
+{% endif %}
+{% for m in (ogx_openai_models | default([])) if (ogx_openai_enabled | default(false) | bool) %}
+        - model_id: {{ m }}
+          provider_id: {{ ogx_openai_provider_id | default('openai-compatible') }}
+          provider_model_id: {{ m }}
+          model_type: llm
+{% endfor %}
+{% for m in (ogx_bedrock_models | default([])) if (ogx_bedrock_enabled | default(false) | bool) %}
+        - model_id: {{ m }}
+          provider_id: {{ ogx_bedrock_provider_id | default('bedrock-inference') }}
+          provider_model_id: {{ m }}
+          model_type: llm
+{% endfor %}
+{% if ogx_enable_rag | default(true) | bool %}
+        # The embedding model the Gen AI playground hardcodes (the BFF's
+        # DefaultEmbeddingModel). Both the id AND the dimension must match, or
+        # the playground reports Model '<id>' not found.
+        - metadata: { embedding_dimension: {{ ogx_embedding_dimension | default(768) }} }
+          model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+          provider_model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+          model_type: embedding
+{% endif %}
+      tool_groups:
+{% if ogx_enable_rag | default(true) | bool %}
+        - toolgroup_id: builtin::rag
+          provider_id: file-search
+{% endif %}
+{% for tg in (ogx_mcp_toolgroups | default([])) %}
+        # MCP servers must be declared here: POST /v1/toolgroups is gone on this
+        # build, so REST registration 404s and leaves OGX with no tools.
+        - toolgroup_id: {{ tg.id }}
+          provider_id: model-context-protocol
+          mcp_endpoint:
+            uri: {{ tg.uri }}
+{% endfor %}
+{% if ogx_enable_rag | default(true) | bool %}
+    vector_stores:
+      default_provider_id: {{ ogx_vector_provider_id | default('faiss') }}
+      default_embedding_model:
+        provider_id: {{ ogx_embedding_provider_id | default('sentence-transformers') }}
+        model_id: {{ ogx_embedding_model_id | default('ibm-granite/granite-embedding-125m-english') }}
+{% endif %}
+    storage:
+      backends:
+        kv_default: { type: kv_sqlite, db_path: /tmp/ogx-kv.db }
+        sql_default: { type: sql_sqlite, db_path: /tmp/ogx-sql.db }
+      stores:
+        metadata: { backend: kv_default, namespace: registry }
+        inference: { backend: sql_default, table_name: inference_store }
+        conversations: { backend: sql_default, table_name: conversations }
+        prompts: { backend: kv_default, namespace: prompts }
+    server:
+      port: {{ ogx_server_port | default(8321) }}

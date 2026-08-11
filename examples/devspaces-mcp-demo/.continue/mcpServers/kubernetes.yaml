@@ -1,0 +1,14 @@
+# Workspace-scoped Continue MCP block. The cluster-wide ~/.continue/config.yaml
+# provisioned by `./ansible-runner.sh devspaces-mcp` already contains this same
+# entry — this file is here so the wiring is visible in the file explorer during
+# the demo, and so the workspace still finds the MCP server if an admin skipped
+# the cluster-wide provisioning.
+#
+# Adjust the namespace in the URL if devspaces_mcp_namespace was overridden.
+name: Kubernetes MCP server
+version: 0.0.1
+schema: v1
+mcpServers:
+  - name: kubernetes-mcp-server
+    type: streamable-http
+    url: http://kubernetes-mcp-server.devspaces-mcp.svc.cluster.local:8080/mcp

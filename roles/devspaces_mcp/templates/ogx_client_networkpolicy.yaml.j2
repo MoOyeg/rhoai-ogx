@@ -1,0 +1,46 @@
+# Let the OGX consumers reach the OGX server.
+#
+# The OGXServer operator manages its own ingress policy (rhoai-ogx-network-policy)
+# which admits ONLY: the same namespace, redhat-ods-applications, and the ingress
+# router. Dev Spaces user namespaces and openshift-lightspeed are not on that list,
+# so pointing them at the OGX endpoint yields a silent connection timeout — the
+# config looks perfect and every chat hangs.
+#
+# NetworkPolicies are ADDITIVE (the union of all policies selecting a pod), so this
+# grants the extra callers without touching, or being overwritten by, the
+# operator-managed policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ogx-clients
+  namespace: {{ ogx_namespace | default('ai-examples') }}
+spec:
+  # Scoped to the OGX server pods — never podSelector: {}, which would
+  # ingress-isolate every other workload in the shared examples project.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ ogx_server_name | default('rhoai-ogx') }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        # Dev Spaces user namespaces (che-operator stamps this on each one).
+        - namespaceSelector:
+            matchLabels:
+              app.kubernetes.io/component: workspaces-namespace
+{% if devspaces_mcp_enable_lightspeed | default(false) | bool %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ lightspeed_namespace | default('openshift-lightspeed') }}
+{% endif %}
+        # The MCP-server namespace, so probes and any in-cluster client work too.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ devspaces_mcp_namespace | default('devspaces-mcp') }}
+{% for ns in (ogx_extra_client_namespaces | default([])) %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ ns }}
+{% endfor %}
+      ports:
+        - protocol: TCP
+          port: {{ ogx_server_port | default(8321) }}

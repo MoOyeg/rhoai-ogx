@@ -1,0 +1,32 @@
+# One HTTPRoute, MULTIPLE PATHS, attached to the Traefik Gateway from another
+# namespace (demo-app -> traefik). Path-based routing:
+#   /foo*  -> whoami-foo   (FOO backend)
+#   /bar*  -> whoami-bar   (BAR backend)
+#   /*     -> whoami-foo   (default/catch-all)
+# No hostnames set, so it matches any Host (e.g. the raw AWS ELB DNS name).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: demo
+  namespace: demo-app
+spec:
+  parentRefs:
+    - name: traefik
+      namespace: traefik
+      sectionName: web
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /foo }
+      backendRefs:
+        - name: whoami-foo
+          port: 80
+    - matches:
+        - path: { type: PathPrefix, value: /bar }
+      backendRefs:
+        - name: whoami-bar
+          port: 80
+    - matches:
+        - path: { type: PathPrefix, value: / }
+      backendRefs:
+        - name: whoami-foo
+          port: 80

@@ -106,10 +106,40 @@
       changed_when: false
       failed_when: false
 
+    # Job completion is NOT registration success. The job treats a 404 from
+    # /v1/toolgroups as non-fatal (newer OGX builds dropped that route in favour
+    # of read-only /v1alpha/admin/connectors), so it exits 0 having registered
+    # nothing. Reporting rc alone prints "registered — ok" for a toolgroup that
+    # does not exist, which is worse than printing nothing.
+    - name: MCP — read what the registration job actually reported
+      ansible.builtin.command: "oc logs job/register-mcp-toolgroup -n {{ mcp_examples_namespace }} --tail=10"
+      register: _reg_log
+      changed_when: false
+      failed_when: false
+
+    - name: MCP — decide whether the toolgroup really registered
+      ansible.builtin.set_fact:
+        mcp_toolgroup_registered: >-
+          {{ (_reg.rc | default(1)) == 0
+             and ((_reg_log.stdout | default('')) is search('REGISTER 2[0-9][0-9]')) }}
+        mcp_toolgroup_detail: >-
+          {{ ((_reg_log.stdout | default('') | regex_search('REGISTER [0-9]+[^\n]*')) | default('no REGISTER line in the job log', true))
+             if (_reg.rc | default(1)) == 0 else 'job did not complete' }}
+
 - name: MCP — summary
   ansible.builtin.debug:
     msg:
       - "Example MCP server '{{ mcp_server_name }}' deployed at {{ mcp_server_url }} (rollout {{ 'ready' if (_mcp_rollout.rc | default(1)) == 0 else 'starting' }})."
       - "Dashboard MCP catalog: {{ 'populated + mcpCatalog enabled' if _mrns.rc == 0 else 'skipped (no model-registry backend)' }}."
-      - "OGX toolgroup: {{ ('registered as ' + mcp_toolgroup_id + ' — ' + ('ok' if (_reg.rc | default(1)) == 0 else 'see job logs')) if (register_mcp_with_ogx | bool and (_ogx_route.stdout | default('') | trim) is match('^https://.+')) else 'skipped (no OGX server, or disabled)' }}."
+      - >-
+        OGX toolgroup:
+        {{ ('registered as ' + mcp_toolgroup_id if (mcp_toolgroup_registered | default(false) | bool)
+            else 'NOT registered (' + (mcp_toolgroup_detail | default('unknown')) + ')')
+           if (register_mcp_with_ogx | bool and (_ogx_route.stdout | default('') | trim) is match('^https://.+'))
+           else 'skipped (no OGX server, or disabled)' }}
+      - >-
+        {{ 'NOTE: this OGX build serves tool connectors read-only (/v1alpha/admin/connectors),
+            so an MCP server can only be attached through the run config, not the REST API.'
+           if (register_mcp_with_ogx | bool) and not (mcp_toolgroup_registered | default(false) | bool)
+           else 'Tools are available to the Gen AI playground tool picker.' }}"
       - "View: OpenShift AI dashboard -> MCP servers (catalog), and the Gen AI playground tool picker."

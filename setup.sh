@@ -43,4 +43,7 @@ Next steps:
   ./ansible-runner.sh install      # do all of the above in order
   ./ansible-runner.sh validate     # verify the install
 
+Standalone demo (no RHOAI needed):
+  ./ansible-runner.sh devspaces-mcp  # Kubernetes MCP server + Dev Spaces + Continue
+
 EOF

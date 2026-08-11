@@ -1,0 +1,91 @@
+---
+# =============================================================================
+# hack/aws-compact-gpu — defaults
+# =============================================================================
+# Override any of these on the command line:
+#   ./ansible-runner.sh hack-aws-compact-gpu -e compact_gpu_instance_type=g5.4xlarge
+#
+# The asset root (/assets in the container) is a bind mount of a host directory —
+# $OGX_ASSET_ROOT, default ./hack/aws-compact-gpu/clusters — so the install assets,
+# the kubeconfig and the metadata.json needed to destroy the cluster all survive the
+# container. That directory is gitignored: it holds cluster credentials.
+
+# --- cluster identity -------------------------------------------------------
+compact_cluster_name: "ogx-compact"
+# Route53 PUBLIC hosted zone to install under. Left empty: auto-discovered, and
+# you are prompted when the account has more than one.
+compact_base_domain: ""
+# Empty: taken from AWS_REGION / AWS_DEFAULT_REGION passed in by ansible-runner.sh.
+compact_aws_region: ""
+
+# --- topology ---------------------------------------------------------------
+# Compact = 3 schedulable control-plane nodes, 0 workers.
+compact_control_plane_replicas: 3
+compact_worker_replicas: 0
+# ...of which this many get a GPU instance type.
+compact_gpu_node_count: 2
+
+# g6.4xlarge = 16 vCPU / 64 GiB / 1x NVIDIA L4 24 GB. g5.4xlarge (1x A10G 24 GB)
+# is the older equivalent; g6e.4xlarge (1x L40S 48 GB) if you want more VRAM.
+compact_gpu_instance_type: "g6.4xlarge"
+# The non-GPU control-plane node. A compact cluster runs the whole platform plus
+# RHOAI on 3 nodes, so do not go below 16 vCPU / 64 GiB.
+compact_cpu_instance_type: "m6i.4xlarge"
+
+compact_root_volume_size: 200        # GiB, non-GPU master
+compact_gpu_root_volume_size: 400    # GiB, GPU masters (model images are large)
+
+# Explicit AZ list. Empty: derived from which AZs actually offer both instance
+# types, GPU-capable zones first (so masters 0 and 1 land on GPU hardware).
+compact_zones: []
+
+# --- networking -------------------------------------------------------------
+compact_network_type: "OVNKubernetes"
+compact_machine_cidr: "10.0.0.0/16"
+compact_cluster_cidr: "10.128.0.0/14"
+compact_cluster_host_prefix: 23
+compact_service_cidr: "172.30.0.0/16"
+compact_publish: "External"
+
+# --- installer --------------------------------------------------------------
+# openshift_version comes from inventory/group_vars/all.yml.
+compact_ocp_version: "{{ openshift_version | default('4.22') }}"
+compact_release_channel: "stable-{{ compact_ocp_version }}"
+compact_mirror_base: "https://mirror.openshift.com/pub/openshift-v4/clients/ocp"
+compact_force_installer_download: false
+compact_install_timeout: 7200        # seconds; installs typically take 35-50 min
+
+# --- paths (container side; /assets is the bind mount) ----------------------
+compact_asset_root: "/assets"
+compact_asset_dir: "{{ compact_asset_root }}/{{ compact_cluster_name }}"
+compact_pull_secret_file: "{{ compact_asset_root }}/.pull-secret.json"
+compact_ssh_key_file: "{{ compact_asset_root }}/.ssh-key.pub"
+compact_installer: "{{ compact_asset_root }}/bin/openshift-install"
+# Host-side path of the same directory, for printing copy-pasteable next steps.
+compact_asset_root_host: >-
+  {{ lookup('env', 'COMPACT_ASSET_ROOT_HOST')
+     | default('./hack/aws-compact-gpu/clusters', true) }}
+
+# --- post-install -----------------------------------------------------------
+# Marks the GPU nodes so they show up in `oc get nodes` ROLES. NFD + the NVIDIA
+# GPU operator (./ansible-runner.sh operators) add the real nvidia.com/* labels.
+compact_gpu_node_label: "node-role.kubernetes.io/gpu"
+
+# Drop the new cluster's kubeconfig in the repo root. ansible-runner.sh mounts the
+# repo at /workspace, and its resolve_kubeconfig falls back to <repo>/kubeconfig
+# when $KUBECONFIG is unset — so every later command ('install', 'gpu-scan', ...)
+# finds this cluster with no export. gitignored, along with the .bak below.
+compact_copy_kubeconfig: true
+compact_repo_kubeconfig: "/workspace/kubeconfig"
+
+# --- destroy ----------------------------------------------------------------
+compact_remove_assets: false
+
+# --- re-install -------------------------------------------------------------
+# compact_reset_assets is deliberately NOT defaulted here: preflight.yml prompts
+# when the asset directory is not empty, and that prompt is guarded by
+# "compact_reset_assets is not defined". Pass -e compact_reset_assets=true to clear
+# the directory without being asked (the only way to get past an asset directory
+# that still holds a metadata.json unattended — that file is the one thing that can
+# drive `openshift-install destroy`, so discarding it orphans the cluster's AWS
+# resources), or -e compact_reset_assets=false to make a dirty directory a hard error.

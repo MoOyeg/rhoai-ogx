@@ -1,0 +1,244 @@
+---
+# The Cluster Observability Operator's Incident Detection feature groups related
+# firing alerts into cluster incidents; a companion MCP server
+# (cluster-health-analyzer) exposes them so Lightspeed can answer "what is broken
+# right now?" from live data instead of generic advice.
+#
+# Everything here is best-effort: the MCP manifests are a dev-preview branch, so a
+# failure downgrades to "incident MCP not registered" rather than failing the run.
+# `coo_incident_mcp_ready` gates the OLSConfig entry.
+
+- name: Incident MCP — assume not ready until proven otherwise
+  ansible.builtin.set_fact:
+    coo_incident_mcp_ready: false
+
+- name: Incident MCP — is the Cluster Observability Operator installed?
+  ansible.builtin.command: oc get crd uiplugins.observability.openshift.io
+  register: _coo_crd
+  changed_when: false
+  failed_when: false
+
+- name: Incident MCP — install the Cluster Observability Operator
+  when:
+    - _coo_crd.rc != 0
+    - lightspeed_manage_coo | bool
+  block:
+    - name: Incident MCP — resolve the COO channel
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/resolve_channel.yml"
+      vars:
+        rc_pkg: cluster-observability-operator
+        rc_catalog: redhat-operators
+        rc_override: "{{ coo_channel }}"
+
+    # NOT openshift-operators. That namespace has ONE shared InstallPlan spanning
+    # every Subscription in it, and RHOAI puts servicemeshoperator3 there with
+    # Manual approval — which pins the whole plan Manual and leaves this
+    # Subscription in UpgradePending forever (the same trap that bit Dev Spaces;
+    # see CLAUDE.md). An AllNamespaces operator gets its own namespace plus a
+    # GLOBAL OperatorGroup (spec: {}, no targetNamespaces). Installing here also
+    # makes COO put its health-analyzer operand in coo_namespace, which is where
+    # every task below already looks for it.
+    - name: Incident MCP — COO namespace + global OperatorGroup
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          - apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: "{{ coo_namespace }}"
+              labels:
+                openshift.io/cluster-monitoring: "true"
+          - apiVersion: operators.coreos.com/v1
+            kind: OperatorGroup
+            metadata:
+              name: cluster-observability-operator
+              namespace: "{{ coo_namespace }}"
+            spec: {}
+
+    - name: Incident MCP — COO Subscription
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: operators.coreos.com/v1alpha1
+          kind: Subscription
+          metadata:
+            name: cluster-observability-operator
+            namespace: "{{ coo_namespace }}"
+          spec:
+            channel: "{{ resolved_channel }}"
+            installPlanApproval: Automatic
+            name: cluster-observability-operator
+            source: redhat-operators
+            sourceNamespace: openshift-marketplace
+
+    # Registers to its OWN name. Reusing _coo_crd here is a trap: when this block
+    # is skipped (COO already installed), Ansible STILL assigns the skip result
+    # to the register, so _coo_crd becomes {"skipped": true} with no .rc and
+    # every later `_coo_crd.rc != 0` blows up with
+    #   'dict object' has no attribute 'rc'
+    # — on the one path where COO was present and everything should have worked.
+    - name: Incident MCP — wait for the UIPlugin CRD
+      ansible.builtin.command: oc get crd uiplugins.observability.openshift.io
+      register: _coo_crd_wait
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: _coo_crd_wait.rc == 0
+
+- name: Incident MCP — was the UIPlugin CRD found (either already there, or after install)?
+  ansible.builtin.set_fact:
+    coo_crd_present: >-
+      {{ ((_coo_crd.rc | default(1)) == 0) or ((_coo_crd_wait.rc | default(1)) == 0) }}
+
+- name: Incident MCP — COO is absent; skipping
+  ansible.builtin.debug:
+    msg: >-
+      The Cluster Observability Operator is not installed and lightspeed_manage_coo is
+      false, so the Incident Detection MCP is skipped. Lightspeed still gets
+      {{ k8s_mcp_name }}.
+  when: not (coo_crd_present | bool)
+
+- name: Incident MCP — enable incident detection and deploy the MCP server
+  when: coo_crd_present | bool
+  block:
+    # One CR does two things: turns on the health-analyzer controller that groups
+    # alerts into incidents, AND registers the console plugin for Observe →
+    # Incidents. If a `monitoring` UIPlugin already exists this MERGES into it —
+    # a second CR with the same name is rejected by the API.
+    - name: Incident MCP — Monitoring UIPlugin with incidents enabled
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition:
+          apiVersion: observability.openshift.io/v1alpha1
+          kind: UIPlugin
+          metadata:
+            name: monitoring
+          spec:
+            type: Monitoring
+            monitoring:
+              incidents:
+                enabled: true
+      register: _coo_uiplugin
+      failed_when: false
+
+    # COO puts its operands in whatever namespace its own Subscription lives in.
+    # We install it into coo_namespace above, but a COO that was ALREADY on the
+    # cluster (the _coo_crd.rc == 0 path, which skips the install block entirely)
+    # may sit anywhere — commonly openshift-operators. Assuming coo_namespace then
+    # waits on a deployment that will never appear there, times out after 5
+    # minutes, and reports "incident MCP not deployed" on a perfectly healthy COO.
+    # So find the operand rather than assume it.
+    - name: Incident MCP — locate the health-analyzer operand
+      # --field-selector, NOT `oc get deploy health-analyzer -A`: naming a
+      # resource together with --all-namespaces is rejected outright with
+      # "a resource cannot be retrieved by name across all namespaces", which
+      # this task would then retry for five minutes before giving up.
+      ansible.builtin.command: >-
+        oc get deploy -A --field-selector metadata.name=health-analyzer
+        -o jsonpath={.items[0].metadata.namespace}
+      register: _coo_ns_probe
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: (_coo_ns_probe.stdout | default('') | trim | length) > 0
+
+    - name: Incident MCP — namespace the incident stack actually runs in
+      ansible.builtin.set_fact:
+        coo_operand_namespace: >-
+          {{ (_coo_ns_probe.stdout | default('') | trim) | default(coo_namespace, true) }}
+
+    # The COO operand emits its incident alerts into cluster-monitoring Prometheus,
+    # which only scrapes namespaces carrying this label.
+    - name: Incident MCP — cluster-monitoring on the COO namespace
+      ansible.builtin.command: >-
+        oc label namespace {{ coo_operand_namespace | default(coo_namespace, true) }}
+        openshift.io/cluster-monitoring=true --overwrite
+      register: _coo_label
+      changed_when: false
+      failed_when: false
+
+    - name: Incident MCP — wait for the health-analyzer deployment
+      ansible.builtin.command: >-
+        oc get deploy health-analyzer -n {{ coo_operand_namespace }}
+        -o jsonpath={.status.readyReplicas}
+      register: _coo_health
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: (_coo_health.stdout | default('0') | trim | int) >= 1
+
+    # The upstream manifests HARDCODE metadata.namespace, so the MCP server always
+    # lands in coo_namespace even when COO itself runs elsewhere. Make sure that
+    # namespace exists before applying, or every apply fails on a missing target.
+    - name: Incident MCP — namespace the cluster-health MCP manifests target
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ coo_namespace }}"
+            labels:
+              openshift.io/cluster-monitoring: "true"
+
+    # Dev-preview manifests: ServiceAccount + Deployment + Service for the
+    # cluster-health MCP server. Applied straight from the upstream branch.
+    #
+    # Deliberately NO -n: these objects carry their own metadata.namespace
+    # (openshift-cluster-observability-operator), and passing a different one
+    # makes oc refuse the whole apply with
+    #   the namespace from the provided object "..." does not match the namespace "..."
+    # which is exactly what happens when COO was pre-installed into
+    # openshift-operators and coo_operand_namespace points there.
+    - name: Incident MCP — apply the cluster-health MCP manifests
+      ansible.builtin.command: >-
+        oc apply -f {{ coo_incident_mcp_manifests }}/{{ item }}
+      loop:
+        - 01_service_account.yaml
+        - 02_deployment.yaml
+        - 03_mcp_service.yaml
+      register: _coo_mcp_apply
+      changed_when: false
+      failed_when: false
+
+    # The Deployment and the Service have DIFFERENT names in these manifests:
+    # Deployment cluster-health-analyzer-mcp, Service cluster-health-mcp-server.
+    # Waiting on deploy/cluster-health-mcp-server therefore fails against a
+    # perfectly healthy 1/1 pod, and the incident MCP is dropped from the
+    # OLSConfig for no reason. The Service name is the one the URL needs.
+    - name: Incident MCP — wait for the MCP server rollout
+      ansible.builtin.command: >-
+        oc rollout status deploy/{{ coo_incident_mcp_deployment | default('cluster-health-analyzer-mcp', true) }}
+        -n {{ coo_namespace }} --timeout=180s
+      register: _coo_mcp_rollout
+      changed_when: false
+      failed_when: false
+      retries: 3
+      delay: 10
+      until: _coo_mcp_rollout.rc == 0
+
+    - name: Incident MCP — mark ready only if the server actually rolled out
+      ansible.builtin.set_fact:
+        coo_incident_mcp_ready: "{{ _coo_mcp_rollout.rc == 0 }}"
+
+    - name: Incident MCP — could not be deployed
+      ansible.builtin.debug:
+        msg: >-
+          The cluster-health MCP server did not roll out, so it will NOT be registered
+          with Lightspeed (registering an unreachable MCP server makes every chat turn
+          hang). These are dev-preview manifests from
+          {{ coo_incident_mcp_manifests }} — check that branch still exists.
+          Last error: {{ (_coo_mcp_apply.results | default([]) | map(attribute='stderr') | select('string') | join(' ')) | truncate(300) }}
+      when: not (coo_incident_mcp_ready | bool)
+
+    - name: Incident MCP — ready
+      ansible.builtin.debug:
+        msg: >-
+          Incident Detection MCP ready at
+          http://cluster-health-mcp-server.{{ coo_namespace }}.svc.cluster.local:{{ coo_incident_mcp_port }}/mcp
+          (Observe -> Incidents is now in the console too).
+      when: coo_incident_mcp_ready | bool

@@ -14,18 +14,40 @@
 - name: "{{ model.served_name }} — use requested modelcar"
   ansible.builtin.set_fact:
     model_storage_uri: "oci://{{ modelcar_registry }}/modelcar-{{ model.slug }}:{{ modelcar_tag }}"
+    model_served_slug: "{{ model.slug }}"
   when: storage_backend == 'modelcar' and _mc.rc == 0
 
 - name: "{{ model.served_name }} — modelcar unverified; fall back to guaranteed model"
   ansible.builtin.set_fact:
     model_storage_uri: "oci://{{ modelcar_registry }}/modelcar-{{ model_fallback_slug }}:{{ modelcar_tag }}"
+    # The weights actually served are now the FALLBACK's, not the requested
+    # model's. Track that separately so the runtime is configured for what is
+    # really loaded (see model_effective_parser below).
+    model_served_slug: "{{ model_fallback_slug }}"
   when: storage_backend == 'modelcar' and _mc.rc != 0
+
+# The tool-call parser is weights-specific: llama3_json for Llama-based models,
+# hermes for Qwen-based ones. When the fallback swaps DeepSeek-Qwen weights for
+# Llama-3.1-8B but the parser stays 'hermes' (the requested model's), vLLM emits
+# tool calls as PROSE and every agent loop — OGX, Continue, Lightspeed — stalls
+# with no error. So derive the parser from the catalog entry for the slug that is
+# actually being loaded, falling back to the requested model's value.
+- name: "{{ model.served_name }} — parser for the weights actually served"
+  ansible.builtin.set_fact:
+    model_effective_parser: >-
+      {{ ((model_catalog | selectattr('slug', 'equalto', model_served_slug | default(model.slug, true))
+           | list | first) | default({}, true)).tool_parser
+         | default(model.tool_parser, true) }}
 
 - name: "{{ model.served_name }} — modelcar fallback notice"
   ansible.builtin.debug:
     msg: >-
       No modelcar found/verifiable for '{{ model.slug }}'. Falling back to the
       guaranteed model '{{ model_fallback_slug }}' (Llama-3.1-8B, needs ~24 GiB GPU).
+      NOTE: the InferenceService keeps the requested name
+      '{{ model.served_name }}' (so any OGX INFERENCE_MODEL still resolves), but
+      the weights behind it are {{ model_fallback_slug }} and the tool-call parser
+      is set to '{{ model_effective_parser }}' to match them.
       To serve '{{ model.hf_repo }}' exactly, re-run with -e model_storage=noobaa
       (or provide an external S3) to stage it from Hugging Face.
   when: storage_backend == 'modelcar' and _mc.rc != 0

@@ -1,0 +1,54 @@
+---
+# install-config.yaml has exactly one `controlPlane` machine pool, so it cannot
+# describe a control plane where only some nodes have GPUs. The generated
+# manifests can: there is one Machine manifest per master. Generate them, rewrite
+# the GPU ones, and stop the ControlPlaneMachineSet from undoing that.
+
+- name: Generate the install manifests
+  ansible.builtin.command:
+    cmd: "{{ compact_installer }} create manifests --dir {{ compact_asset_dir }}"
+  register: compact_manifests
+  changed_when: true
+
+- name: Give {{ compact_gpu_node_count }} control-plane machines the GPU instance type
+  ansible.builtin.command:
+    cmd: >-
+      python3 {{ playbook_dir }}/files/prepare_manifests.py
+      --dir {{ compact_asset_dir }}
+      --gpu-type {{ compact_gpu_instance_type }}
+      --gpu-count {{ compact_gpu_node_count }}
+      --gpu-zones {{ compact_gpu_zones | default([]) | join(',') }}
+      --gpu-root-volume {{ compact_gpu_root_volume_size }}
+  register: compact_patch_raw
+  changed_when: true
+  failed_when: false
+
+- name: Fail when the manifest patcher itself crashed
+  ansible.builtin.fail:
+    msg: "prepare_manifests.py failed: {{ compact_patch_raw.stderr | default('') }}"
+  when:
+    - compact_patch_raw.rc != 0
+    - (compact_patch_raw.stdout | trim | length) == 0
+
+- name: Parse the manifest patch result
+  ansible.builtin.set_fact:
+    compact_patch: "{{ compact_patch_raw.stdout | from_json }}"
+
+- name: Fail when the control plane could not be made heterogeneous
+  ansible.builtin.fail:
+    msg: "{{ compact_patch.error }}"
+  when: compact_patch.error is defined
+
+- name: Show the resulting control plane
+  ansible.builtin.debug:
+    msg: |-
+      Control-plane machines:
+      {% for machine in compact_patch.gpu %}
+        {{ machine.name }}  {{ machine.zone }}  {{ machine.type }}  (GPU)
+      {% endfor %}
+      {% for machine in compact_patch.cpu %}
+        {{ machine.name }}  {{ machine.zone }}  {{ machine.type }}
+      {% endfor %}
+      ControlPlaneMachineSet: {{ compact_patch.cpms }}  (Inactive keeps the CPMS
+        operator from rolling the GPU masters back to a uniform pool spec)
+      mastersSchedulable: {{ compact_patch.masters_schedulable }}

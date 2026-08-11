@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ k8s_mcp_name }}-config
+  namespace: {{ devspaces_mcp_namespace }}
+data:
+  # containers/kubernetes-mcp-server — docs/configuration.md.
+  config.toml: |
+    log_level = {{ k8s_mcp_log_level }}
+    # `port` is a STRING in this TOML (the Go struct field is a string, not an int).
+    port = "{{ k8s_mcp_port }}"
+    list_output = "yaml"
+    # No tool/prompt change notifications — upstream's recommendation for
+    # container deployments and load balancing.
+    stateless = true
+    # Running as a Pod: talk to THIS cluster using the pod's ServiceAccount
+    # rather than resolving a kubeconfig.
+    cluster_provider_strategy = "in-cluster"
+    # Expose only tools annotated readOnlyHint=true. This is the demo's safety
+    # rail: resources_create_or_update, resources_delete, pods_delete, pods_exec
+    # and helm_install/uninstall are not registered at all.
+    read_only = {{ k8s_mcp_read_only | bool | lower }}
+    toolsets = {{ k8s_mcp_toolsets | to_json }}
+{% if k8s_mcp_denied_resources | length > 0 %}
+{% for r in k8s_mcp_denied_resources %}
+
+    [[denied_resources]]
+    group = "{{ r.group }}"
+    version = "{{ r.version }}"
+    kind = "{{ r.kind }}"
+{% endfor %}
+{% endif %}

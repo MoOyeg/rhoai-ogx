@@ -1,0 +1,24 @@
+{
+  "display_name": "{{ autorag_run_name }}",
+  "description": "AutoRAG optimization run created by ansible-runner",
+  "pipeline_version_reference": {
+    "pipeline_id": "{{ _pipeline_id }}",
+    "pipeline_version_id": "{{ _version_id }}"
+  },
+  "runtime_config": {
+    "parameters": {
+      "embeddings_models": {{ autorag_embedding_models | to_json }},
+      "generation_models": {{ autorag_generation_models | to_json }},
+      "input_data_bucket_name": "{{ _bucket.stdout | trim }}",
+      "input_data_key": "{{ autorag_data_prefix }}/input_data/",
+      "input_data_secret_name": "{{ autorag_s3_connection }}",
+      "llama_stack_secret_name": "{{ autorag_llama_stack_secret }}",
+      "llama_stack_vector_io_provider_id": "{{ autorag_vector_io_provider }}",
+      "optimization_max_rag_patterns": {{ autorag_max_rag_patterns | int }},
+      "optimization_metric": "{{ autorag_optimization_metric }}",
+      "test_data_bucket_name": "{{ _bucket.stdout | trim }}",
+      "test_data_key": "{{ autorag_data_prefix }}/benchmark_data.json",
+      "test_data_secret_name": "{{ autorag_s3_connection }}"
+    }
+  }
+}

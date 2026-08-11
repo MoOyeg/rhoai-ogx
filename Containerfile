@@ -1,4 +1,4 @@
-ARG OPENSHIFT_VERSION=4.19
+ARG OPENSHIFT_VERSION=4.22
 
 FROM registry.access.redhat.com/ubi9/ubi:latest
 
@@ -14,12 +14,14 @@ RUN dnf install -y \
 
 # Install Ansible and the Python libraries the kubernetes.core collection needs
 # (kubernetes client for k8s/k8s_info modules; jsonpatch for strategic patches).
+# boto3 is only used by hack/aws-compact-gpu to probe AWS before an IPI install.
 RUN pip3 install --no-cache-dir \
     'ansible>=2.15' \
     'kubernetes>=27.2.0' \
     jsonpatch \
     jinja2 \
-    pyyaml
+    pyyaml \
+    boto3
 
 # Install the required Ansible collections
 COPY requirements.yml /tmp/requirements.yml

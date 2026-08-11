@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ devspaces_mcp_namespace_che }}
+---
+apiVersion: org.eclipse.che/v2
+kind: CheCluster
+metadata:
+  name: {{ devspaces_mcp_checluster_name }}
+  namespace: {{ devspaces_mcp_namespace_che }}
+spec:
+  devEnvironments:
+    # Per-user workspace namespace. We mostly READ this back, to tell the user
+    # where the replicated workspaces-config objects land.
+    defaultNamespace:
+      template: {{ devspaces_mcp_user_namespace_template }}
+    # /home/user must persist: our subpath mounts (~/.continue/config.yaml,
+    # ~/.aws/credentials) sit on top of it, and Continue writes its index there.
+    persistUserHome:
+      enabled: true
+    # The first start downloads the Continue VSIX from Open VSX; the 300s default
+    # is tight enough to trip on a slow link.
+    startTimeoutSeconds: {{ devspaces_mcp_workspace_start_timeout }}
+  components:
+    pluginRegistry:
+      # Where the Continue VSIX comes from. Point at a mirror on disconnected
+      # clusters. NOTE: "" DISABLES the marketplace outright — it does not mean
+      # "fall back to the default"; use spec.components.openVSXRegistry.enable
+      # for the embedded registry instead.
+      openVSXURL: "{{ devspaces_mcp_openvsx_url }}"

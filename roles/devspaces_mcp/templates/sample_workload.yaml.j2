@@ -1,0 +1,123 @@
+# Three workloads with three DIFFERENT failure signatures, so the demo has
+# something real to diagnose and each MCP tool earns its place:
+#   inventory-api  healthy               -> pods_list shows the contrast
+#   payment-api    ImagePullBackOff      -> events_list is the only place the reason appears
+#   report-worker  OOMKilled/CrashLoop   -> pods_log + pods_get lastState.terminated
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-api
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: inventory-api
+    demo: devspaces-mcp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inventory-api
+  template:
+    metadata:
+      labels:
+        app: inventory-api
+        demo: devspaces-mcp
+    spec:
+      containers:
+        - name: api
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              while true; do
+                echo "$(date -Is) inventory-api: served 12 requests, p99=41ms"
+                sleep 30
+              done
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 128Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-api
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: payment-api
+    demo: devspaces-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment-api
+  template:
+    metadata:
+      labels:
+        app: payment-api
+        demo: devspaces-mcp
+    spec:
+      containers:
+        - name: api
+          # Deliberately does not exist -> ImagePullBackOff. The pod status alone
+          # does not say why; only the events carry the registry error, so the
+          # agent has to chain pods_list -> events_list to answer "why".
+          image: quay.io/rhoai-ogx-demo/payment-api:v2.4.1
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 128Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-worker
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: report-worker
+    demo: devspaces-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-worker
+  template:
+    metadata:
+      labels:
+        app: report-worker
+        demo: devspaces-mcp
+    spec:
+      containers:
+        - name: worker
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          # Logs a plausible story, then allocates past its 64Mi limit -> the
+          # kernel OOM-kills it and the Deployment CrashLoopBackOffs. The clue is
+          # in the logs AND in lastState.terminated.reason=OOMKilled.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "$(date -Is) report-worker: starting nightly rollup"
+              echo "$(date -Is) report-worker: loading 2.1M rows into memory"
+              i=0
+              BUF=""
+              while true; do
+                i=$((i+1))
+                BUF="$BUF$(head -c 2000000 /dev/zero | tr '\0' 'x')"
+                echo "$(date -Is) report-worker: buffered chunk $i (rollup ${i}0% complete)"
+                sleep 1
+              done
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 64Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }

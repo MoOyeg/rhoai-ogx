@@ -1,0 +1,29 @@
+# VARIANT of 03-traefik-lb-service.yaml: expose Traefik via a NodePort instead of
+# provisioning an AWS ELB. kube-proxy opens the same high port on EVERY node; any
+# node's IP on that port reaches Traefik (and thus the Gateway/HTTPRoutes).
+#
+#   client -> <nodeIP>:<nodePort> -> kube-proxy -> Traefik pod :8000
+#
+# This selects the SAME Traefik pods as the LoadBalancer Service, so both can
+# coexist — you can hit either the ELB (03-...) or a node:nodePort (this file).
+#
+# Closest analog to the OpenShift HAProxy router's "listen on the node" models:
+#   - NodePort strategy      -> this manifest (kube-proxy high port)
+#   - HostNetwork strategy   -> router binds node :80/:443 directly (see README notes)
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-nodeport
+  namespace: traefik
+  labels:
+    app: traefik
+spec:
+  type: NodePort
+  selector:
+    app: traefik
+  ports:
+    - name: web
+      port: 80
+      targetPort: 8000
+      nodePort: 30080      # 30000-32767; omit to auto-assign
+      protocol: TCP

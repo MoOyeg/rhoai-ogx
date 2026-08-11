@@ -1,0 +1,39 @@
+# Uploads the AutoRAG sample data (Red Hat Summit 2026 schedule + benchmark) into
+# the project's S3 bucket under the {{ autorag_data_prefix }}/ prefix. Runs in-cluster
+# because the Noobaa endpoint is cluster-internal; reads bucket + creds from the S3
+# connection secret.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ autorag_upload_job }}
+  namespace: {{ autorag_namespace }}
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: upload
+          image: {{ autorag_upload_image }}
+          envFrom:
+            - secretRef: { name: {{ autorag_s3_connection }} }
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              pip install --quiet boto3 2>/dev/null
+              python3 - <<'PY'
+              import os, boto3, urllib3, urllib.request
+              urllib3.disable_warnings()
+              BUCKET=os.environ["AWS_S3_BUCKET"]; EP=os.environ["AWS_S3_ENDPOINT"]
+              s3=boto3.client("s3", endpoint_url=EP, verify=False)
+              base="{{ autorag_sample_data_base_url }}"
+              files={"{{ autorag_data_prefix }}/benchmark_data.json": base+"/benchmark_data.json"}
+              for d in {{ autorag_sample_doc_days | to_json }}:
+                  files[f"{{ autorag_data_prefix }}/input_data/rh_summit_2026_{d}.md"]=f"{base}/input_data/rh_summit_2026_{d}.md"
+              for key,url in files.items():
+                  data=urllib.request.urlopen(url, timeout=30).read()
+                  s3.put_object(Bucket=BUCKET, Key=key, Body=data)
+                  print("uploaded", key, len(data), "bytes")
+              print("IN BUCKET:", [o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET, Prefix="{{ autorag_data_prefix }}/").get("Contents",[])])
+              PY

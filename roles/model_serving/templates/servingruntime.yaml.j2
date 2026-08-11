@@ -30,7 +30,10 @@ spec:
         - "--tensor-parallel-size={{ gpu_count }}"
 {% endif %}
         - "--enable-auto-tool-choice"
-        - "--tool-call-parser={{ model.tool_parser }}"
+        # model_effective_parser, not model.tool_parser: the modelcar fallback can
+        # substitute different weights, and a parser that does not match them makes
+        # vLLM return tool calls as prose instead of finish_reason=tool_calls.
+        - "--tool-call-parser={{ model_effective_parser | default(model.tool_parser, true) }}"
       env:
         - name: HF_HOME
           value: /tmp/hf_home

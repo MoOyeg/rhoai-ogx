@@ -1,0 +1,20 @@
+# Llama-stack connection the AutoRAG pipeline reads as `llama_stack_secret_name`.
+# Points at the OGX Llama-stack RAG server (rhoai-ogx) via its in-cluster Service.
+# Our OGX server runs without authN, so the API key is a placeholder ("none").
+# (AutoRAG's reference setup enables Keycloak oauth2 on the llama-stack; we skip
+# that for the sample run.)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llama-stack-connection
+  namespace: ai-examples
+  labels:
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/managed: "true"
+  annotations:
+    opendatahub.io/connection-type-ref: "llama-stack"
+    openshift.io/display-name: "OGX Llama-stack (rhoai-ogx)"
+type: Opaque
+stringData:
+  LLAMA_STACK_CLIENT_BASE_URL: "http://rhoai-ogx-service.ai-examples.svc.cluster.local:8321"
+  LLAMA_STACK_CLIENT_API_KEY: "none"

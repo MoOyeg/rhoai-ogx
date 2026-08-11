@@ -1,0 +1,81 @@
+# containers/kubernetes-mcp-server — in-cluster, read-only, ClusterIP only.
+#   streamable-HTTP  http://{{ k8s_mcp_name }}.{{ devspaces_mcp_namespace }}.svc.cluster.local:{{ k8s_mcp_port }}/mcp
+#   SSE              .../sse        health  .../healthz        metrics  .../metrics
+# There is deliberately NO Route: the server holds a cluster-reader identity, so
+# anything that can reach it can read the cluster. Callers are restricted to Dev
+# Spaces workspace namespaces by mcp_networkpolicy.yaml.j2.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ k8s_mcp_name }}
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: {{ k8s_mcp_name }}
+spec:
+  replicas: {{ k8s_mcp_replicas }}
+  selector:
+    matchLabels:
+      app: {{ k8s_mcp_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ k8s_mcp_name }}
+      annotations:
+        # Roll the pods when config.toml changes — the server only re-reads its
+        # config on SIGHUP, so without this a toolset/read_only edit would apply
+        # silently to nothing.
+        rhoai-ogx/config-checksum: "{{ mcp_config_checksum }}"
+    spec:
+      serviceAccountName: {{ k8s_mcp_name }}
+      containers:
+        - name: kubernetes-mcp-server
+          image: {{ k8s_mcp_image }}:{{ k8s_mcp_image_tag }}
+          # The image ENTRYPOINT is the binary itself (USER 65532) — pass args
+          # only. A `command:` here would replace the entrypoint and break it.
+          args:
+            - "--config=/etc/kubernetes-mcp-server/config.toml"
+            - "--port={{ k8s_mcp_port }}"
+          ports:
+            - { name: http, containerPort: {{ k8s_mcp_port }}, protocol: TCP }
+          volumeMounts:
+            - { name: config, mountPath: /etc/kubernetes-mcp-server, readOnly: true }
+          # /healthz is unauthenticated and 200s as soon as the listener is up.
+          # Do NOT probe /mcp — a GET there is 405 and the probe would fail.
+          readinessProbe:
+            httpGet: { path: /healthz, port: {{ k8s_mcp_port }} }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet: { path: /healthz, port: {{ k8s_mcp_port }} }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: "1",  memory: {{ k8s_mcp_memory_limit }} }
+          # OpenShift restricted-v2 compliant (UID range applied automatically).
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ k8s_mcp_name }}-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ k8s_mcp_name }}
+  namespace: {{ devspaces_mcp_namespace }}
+  labels:
+    app: {{ k8s_mcp_name }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ k8s_mcp_name }}
+  ports:
+    - { name: http, port: {{ k8s_mcp_port }}, targetPort: {{ k8s_mcp_port }}, protocol: TCP }

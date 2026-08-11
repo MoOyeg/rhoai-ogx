@@ -1,0 +1,104 @@
+---
+# Branch (a): serve the model with a PLAIN vLLM Deployment. No ServingRuntime,
+# no InferenceService, no KServe controller, no RHOAI operator.
+
+- name: vLLM — accelerator + image facts
+  ansible.builtin.set_fact:
+    dsmcp_accel_resource: "{{ 'amd.com/gpu' if (gpu_vendor | default('nvidia')) == 'amd' else 'nvidia.com/gpu' }}"
+    dsmcp_vllm_image: "{{ vllm_rocm_image if (gpu_vendor | default('nvidia')) == 'amd' else devspaces_mcp_vllm_image }}"
+
+# Read StorageClasses structurally rather than with
+# `-o jsonpath='{...storageclass\.kubernetes\.io/is-default-class...}'` — the
+# command module's shlex split eats the backslashes and the query returns empty.
+- name: vLLM — list StorageClasses
+  kubernetes.core.k8s_info:
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+  register: _sc
+  failed_when: false
+
+- name: vLLM — resolve the StorageClass
+  ansible.builtin.set_fact:
+    dsmcp_vllm_sc: >-
+      {%- if (devspaces_mcp_vllm_storage_class | length) > 0 -%}
+      {{ devspaces_mcp_vllm_storage_class }}
+      {%- else -%}
+      {%- set found = [] -%}
+      {%- for sc in (_sc.resources | default([])) -%}
+      {%- if (sc.metadata.annotations | default({})).get('storageclass.kubernetes.io/is-default-class') == 'true' -%}
+      {%- set _ = found.append(sc.metadata.name) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ found[0] if found else '' }}
+      {%- endif -%}
+
+- name: vLLM — no StorageClass; weights fall back to an emptyDir
+  ansible.builtin.debug:
+    msg: >-
+      No default StorageClass found, so the model volume is an emptyDir — the
+      weights are re-staged on every pod restart. Set
+      -e devspaces_mcp_vllm_storage_class=<name> to avoid that.
+  when: (dsmcp_vllm_sc | trim | length) == 0
+
+- name: vLLM — gated Hugging Face repo with no token
+  ansible.builtin.debug:
+    msg: >-
+      weights_mode=hf and '{{ dsmcp_vllm_entry.hf_repo }}' is not a public RedHatAI
+      repo, but hf_token is empty. Gated repos fail at startup with
+      '401 Cannot access gated repo'. Set -e hf_token=hf_xxx, choose a RedHatAI
+      model, or use -e devspaces_mcp_vllm_weights_mode=modelcar.
+  when:
+    - devspaces_mcp_vllm_weights_mode == 'hf'
+    - (hf_token | default('') | length) == 0
+    - not (dsmcp_vllm_entry.hf_repo is match('^RedHatAI/'))
+
+- name: vLLM — Hugging Face token Secret (consumed only when weights_mode=hf)
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ devspaces_mcp_vllm_name }}-hf-token"
+        namespace: "{{ devspaces_mcp_namespace }}"
+      type: Opaque
+      stringData:
+        HF_TOKEN: "{{ hf_token | default('') }}"
+  no_log: true
+
+- name: vLLM — PVC + Deployment + Service
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'vllm.yaml.j2') | from_yaml_all | list }}"
+
+- name: vLLM — wait for the rollout (staging + weight load can take 10-30 min)
+  ansible.builtin.command: >-
+    oc rollout status deploy/{{ devspaces_mcp_vllm_name }}
+    -n {{ devspaces_mcp_namespace }} --timeout=600s
+  register: _vllm_rollout
+  changed_when: false
+  failed_when: false
+  retries: "{{ [1, ((devspaces_mcp_vllm_startup_minutes | int) // 10)] | max }}"
+  delay: 10
+  until: _vllm_rollout.rc == 0
+
+- name: vLLM — wait for /v1/models to answer in-cluster
+  ansible.builtin.command: >-
+    oc run vllm-probe-{{ 99999 | random }} --rm -i --restart=Never
+    -n {{ devspaces_mcp_namespace }} --timeout=60s
+    --image=registry.access.redhat.com/ubi9/ubi-minimal --
+    curl -s -o /dev/null -w '%{http_code}' {{ dsmcp_llm_api_base }}/models
+  register: _vllm_probe
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 20
+  until: "'200' in (_vllm_probe.stdout | default(''))"
+
+- name: vLLM — summary
+  ansible.builtin.debug:
+    msg:
+      - "vLLM serving '{{ dsmcp_llm_model }}' at {{ dsmcp_llm_api_base }}"
+      - "Weights: {{ devspaces_mcp_vllm_weights_mode }} ({{ dsmcp_vllm_entry.hf_repo }})"
+      - "Tool parser: {{ dsmcp_vllm_entry.tool_parser }}  (--enable-auto-tool-choice is on)"
+      - "/v1/models: HTTP {{ _vllm_probe.stdout | default('?') | trim }}"

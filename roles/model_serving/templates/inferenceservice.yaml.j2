@@ -8,6 +8,12 @@ metadata:
     serving.kserve.io/deploymentMode: RawDeployment
   labels:
     opendatahub.io/dashboard: "true"
+    # The Gen AI playground lists deployed models (AAModels) from InferenceServices
+    # carrying this label IN THE SELECTED PROJECT, and marks a Llama Stack model
+    # "unavailable" unless a matching Ready ISVC (name == the model id without its
+    # provider prefix) exists in that project. Serve models in ogx_namespace with
+    # this label so the playground model picker enables them.
+    opendatahub.io/genai-asset: "true"
 spec:
   predictor:
 {% if storage_backend in ['noobaa', 'external'] %}

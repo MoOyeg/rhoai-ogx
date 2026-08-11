@@ -1,0 +1,41 @@
+# Uploads the vendored AutoRAG sample data (Red Hat Summit 2026 schedule + benchmark)
+# into the project's S3 (Noobaa) bucket, under the autorag/ prefix. The Noobaa
+# endpoint is cluster-internal, so this runs in-cluster and reads the bucket + creds
+# from the existing `aws-connection-example-s3` connection. Produces:
+#   s3://<bucket>/autorag/benchmark_data.json
+#   s3://<bucket>/autorag/input_data/rh_summit_2026_2026051{1..4}.md
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: autorag-upload-sample-data
+  namespace: ai-examples
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: upload
+          image: registry.access.redhat.com/ubi9/python-311
+          envFrom:
+            - secretRef: { name: aws-connection-example-s3 }   # AWS_* keys + bucket + endpoint
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              pip install --quiet boto3 2>/dev/null
+              python3 - <<'PY'
+              import os, boto3, urllib3, urllib.request
+              urllib3.disable_warnings()
+              BUCKET=os.environ["AWS_S3_BUCKET"]; EP=os.environ["AWS_S3_ENDPOINT"]
+              s3=boto3.client("s3", endpoint_url=EP, verify=False)
+              base="https://raw.githubusercontent.com/red-hat-data-services/red-hat-ai-examples/main/examples/autorag/data/rh_summit_2026"
+              files={"autorag/benchmark_data.json": base+"/benchmark_data.json"}
+              for d in ["20260511","20260512","20260513","20260514"]:
+                  files[f"autorag/input_data/rh_summit_2026_{d}.md"]=f"{base}/input_data/rh_summit_2026_{d}.md"
+              for key,url in files.items():
+                  data=urllib.request.urlopen(url, timeout=30).read()
+                  s3.put_object(Bucket=BUCKET, Key=key, Body=data)
+                  print("uploaded", key, len(data), "bytes")
+              print("IN BUCKET:", [o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET, Prefix="autorag/").get("Contents",[])])
+              PY

@@ -1,0 +1,24 @@
+---
+# autorag — set up Red Hat AI's AutoRAG example (the Documents RAG Optimization
+# Pipeline, IBM ai4rag) against the OGX / Llama Stack RAG server, and launch an
+# optimization run.
+#
+#   ./ansible-runner.sh autorag
+#   ./ansible-runner.sh autorag -e autorag_max_rag_patterns=8 -e autorag_create_run=true
+#
+# Prerequisites (fail-fast checks in the role):
+#   - OGX Llama-stack server Ready (./ansible-runner.sh ogx) — the RAG backend,
+#     with the inline Milvus vector DB (ogx_enable_rag: true, on by default).
+#   - A Ready DataSciencePipelinesApplication (pipelines feature + pipeline server).
+#   - An S3 (Noobaa) data connection in the project.
+#
+# The role: creates the Llama-stack connection secret, uploads the sample data
+# (Red Hat Summit 2026 schedule + benchmark) to S3, discovers the entitled
+# odh-autorag image for this RHOAI version and patches the compiled pipeline,
+# imports it into the pipeline server, and (optionally) creates a run.
+- name: AutoRAG — Documents RAG Optimization Pipeline against OGX
+  hosts: target
+  gather_facts: false
+  roles:
+    - preflight
+    - autorag
