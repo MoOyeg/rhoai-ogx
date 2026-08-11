@@ -2,6 +2,35 @@
 # Deploy example MCP servers, enable the RHOAI MCP catalog, and register the
 # server with the OGX / Llama Stack so its tools appear in the Gen AI playground.
 
+# The dashboard MCP catalog can LIST servers without this, but deploying one
+# creates an MCPServer CR — without the CRD that fails with
+# "MCP server CRD is not available on this cluster".
+- name: MCP — install the MCP Lifecycle Operator (owns the MCPServer CRD)
+  ansible.builtin.include_tasks: mcp_lifecycle_operator.yml
+  when: mcp_lifecycle_install | bool
+
+- name: MCP — example MCPServer managed by the lifecycle operator
+  when:
+    - mcp_lifecycle_install | bool
+    - mcp_lifecycle_deploy_example | bool
+    - (_mcplo_final.rc | default(1)) == 0
+  block:
+    - name: MCP — MCPServer + its ServiceAccount, RBAC and config
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'mcp_lifecycle_server.yaml.j2') | from_yaml_all | list }}"
+
+    - name: MCP — wait for the operator to reconcile it
+      ansible.builtin.command: >-
+        oc get mcpserver {{ mcp_lifecycle_server_name }}
+        -n {{ mcp_lifecycle_server_namespace }} -o jsonpath={.status.conditions[*].type}
+      register: _mcplo_srv
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 10
+      until: (_mcplo_srv.stdout | default('') | trim | length) > 0
+
 - name: MCP — derive the MCP server endpoint URL
   ansible.builtin.set_fact:
     mcp_server_path: "{{ '/sse' if mcp_server_transport == 'sse' else '/mcp' }}"

@@ -1,0 +1,75 @@
+# A read-only OpenShift MCP server managed by the MCP Lifecycle Operator.
+#
+# This is the shape the RHOAI dashboard's MCP catalog produces when you deploy a
+# server from it, so having one here proves the whole path works end to end: CRD
+# present -> operator reconciles -> Deployment + Service appear.
+#
+# The operator builds the workload from spec.source/config/runtime — do NOT write
+# a Deployment by hand; the operator owns it.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ mcp_lifecycle_server_sa }}
+  namespace: {{ mcp_lifecycle_server_namespace }}
+---
+# Read-only cluster access. `view` is the built-in role the Red Hat walkthrough
+# uses; cluster-reader is the wider equivalent. The server ALSO runs with
+# read_only = true below, so the guardrail is enforced twice — the RBAC stops it
+# writing even if the toolset config were changed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ mcp_lifecycle_server_sa }}-{{ mcp_lifecycle_server_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ mcp_lifecycle_server_cluster_role }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ mcp_lifecycle_server_sa }}
+    namespace: {{ mcp_lifecycle_server_namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ mcp_lifecycle_server_name }}-config
+  namespace: {{ mcp_lifecycle_server_namespace }}
+data:
+  # NOTE `port` is a STRING here. The server parses this TOML with a string-typed
+  # port field, and an int makes it fail to start.
+  config.toml: |
+    log_level = {{ mcp_lifecycle_server_log_level | default(5) }}
+    port = "{{ mcp_lifecycle_server_port | default(8080) }}"
+    read_only = {{ mcp_lifecycle_server_read_only | default(true) | bool | lower }}
+    toolsets = {{ mcp_lifecycle_server_toolsets | default(['core', 'config']) | to_json }}
+---
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: {{ mcp_lifecycle_server_name }}
+  namespace: {{ mcp_lifecycle_server_namespace }}
+  labels:
+    opendatahub.io/dashboard: "true"
+spec:
+  source:
+    type: ContainerImage
+    containerImage:
+      ref: {{ mcp_lifecycle_server_image }}
+  config:
+    port: {{ mcp_lifecycle_server_port | default(8080) }}
+    arguments:
+      - --config
+      - /etc/mcp-config/config.toml
+    storage:
+      # Mounts the ConfigMap above at /etc/mcp-config, which is where --config
+      # points. The server re-reads its config only on SIGHUP, so an edit needs
+      # the pod restarted to take effect.
+      - path: /etc/mcp-config
+        source:
+          type: ConfigMap
+          configMap:
+            name: {{ mcp_lifecycle_server_name }}-config
+  runtime:
+    security:
+      serviceAccountName: {{ mcp_lifecycle_server_sa }}

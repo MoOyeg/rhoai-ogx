@@ -1,0 +1,81 @@
+---
+# Install the MCP Lifecycle Operator, which owns the MCPServer CRD.
+#
+# WHY: the RHOAI dashboard's MCP catalog can *list* servers from a catalog
+# ConfigMap with nothing else installed, but its "install/deploy" action creates
+# an MCPServer custom resource. Without this operator that fails with
+#   "MCP server CRD is not available on this cluster"
+# — the catalog looks fine right up until you try to deploy from it.
+#
+# It is NOT an OLM operator: it ships as a single manifest, so it appears in no
+# catalog and `oc get packagemanifest` will never find it. That manifest carries
+# its own Namespace (mcp-lifecycle-operator-system), CRD, RBAC, Service and
+# Deployment.
+#   https://github.com/openshift/mcp-lifecycle-operator
+
+- name: MCP lifecycle — is the MCPServer CRD already registered?
+  ansible.builtin.command: oc get crd {{ mcp_lifecycle_crd }}
+  register: _mcplo_crd0
+  changed_when: false
+  failed_when: false
+
+- name: MCP lifecycle — already installed
+  ansible.builtin.debug:
+    msg: "{{ mcp_lifecycle_crd }} is already registered — skipping the operator install."
+  when: _mcplo_crd0.rc == 0
+
+- name: MCP lifecycle — install the operator
+  when: _mcplo_crd0.rc != 0
+  block:
+    # No -n. Every object in this manifest carries its own metadata.namespace,
+    # and passing a different one makes oc reject the whole apply with
+    #   the namespace from the provided object "..." does not match the namespace "..."
+    - name: MCP lifecycle — apply the operator manifest
+      ansible.builtin.command: "oc apply -f {{ mcp_lifecycle_manifest }}"
+      register: _mcplo_apply
+      changed_when: "'created' in (_mcplo_apply.stdout | default('')) or 'configured' in (_mcplo_apply.stdout | default(''))"
+      failed_when: false
+
+    - name: MCP lifecycle — the manifest could not be applied
+      ansible.builtin.fail:
+        msg: >-
+          Applying {{ mcp_lifecycle_manifest }} failed. This is a release-pinned
+          URL on GitHub — check the tag still exists, and that the cluster can
+          reach raw.githubusercontent.com (a disconnected cluster needs the
+          manifest mirrored and mcp_lifecycle_manifest pointed at the copy).
+          Error: {{ (_mcplo_apply.stderr | default('')) | truncate(400) }}
+      when: _mcplo_apply.rc != 0
+
+    - name: MCP lifecycle — wait for the MCPServer CRD to register
+      ansible.builtin.command: oc get crd {{ mcp_lifecycle_crd }}
+      register: _mcplo_crd
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 10
+      until: _mcplo_crd.rc == 0
+
+    # The operand image comes from registry.redhat.io, which the cluster's global
+    # pull secret already covers — no extra credentials needed.
+    - name: MCP lifecycle — wait for the controller rollout
+      ansible.builtin.command: >-
+        oc rollout status deploy/{{ mcp_lifecycle_deployment }}
+        -n {{ mcp_lifecycle_namespace }} --timeout=300s
+      register: _mcplo_rollout
+      changed_when: false
+      failed_when: false
+
+- name: MCP lifecycle — confirm the CRD is present
+  ansible.builtin.command: oc get crd {{ mcp_lifecycle_crd }}
+  register: _mcplo_final
+  changed_when: false
+  failed_when: false
+
+- name: MCP lifecycle — result
+  ansible.builtin.debug:
+    msg:
+      - >-
+        MCPServer CRD ({{ mcp_lifecycle_crd }}):
+        {{ 'registered — the dashboard MCP catalog can now deploy servers'
+           if _mcplo_final.rc == 0 else 'NOT registered — deploying from the catalog will still fail' }}
+      - "Controller: {{ mcp_lifecycle_deployment }} in {{ mcp_lifecycle_namespace }} ({{ 'ready' if (_mcplo_rollout.rc | default(0)) == 0 else 'still starting' }})"

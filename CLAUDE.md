@@ -350,6 +350,33 @@ export KUBECONFIG=/path/to/kubeconfig
 - Prefer serving the model whose modelcar exists under its **true name**: the ISVC name is the
   `--served-model-name` and any OGX `INFERENCE_MODEL` must equal it.
 
+## The dashboard MCP catalog needs the MCP Lifecycle Operator
+- `mcpCatalog: true` + catalog-source ConfigMaps make the dashboard **list** MCP servers, but
+  deploying one from the catalog creates an **`MCPServer`** CR. Without its CRD the UI fails with
+  **"MCP server CRD is not available on this cluster"** — the catalog looks perfectly healthy
+  right up to the moment you click install.
+- The CRD comes from the **MCP Lifecycle Operator** (`openshift/mcp-lifecycle-operator`), which
+  is **NOT an OLM operator**: it ships as a single manifest, so it appears in no CatalogSource and
+  `oc get packagemanifest` will never find it. Searching all 580 packages on a 3.5 cluster returns
+  only Kuadrant's unrelated `mcp-gateway` (`MCPServerRegistration`/`MCPVirtualServer`). Nor is it
+  a DSC component — `aigateway: Managed` registers `aigateways.components.platform...` and no MCP
+  CRD at all, so enabling it does not help.
+- Install it by applying `dist/install.yaml` from a release tag **with no `-n`**: every object
+  carries its own `metadata.namespace` (`mcp-lifecycle-operator-system`), and passing one fails
+  the whole apply. It brings the Namespace, CRD `mcpservers.mcp.x-k8s.io` (v1alpha1, Namespaced),
+  RBAC, Service and controller. The operand image is on `registry.redhat.io`, already covered by
+  the cluster pull secret. `roles/mcp_examples/tasks/mcp_lifecycle_operator.yml`.
+- An `MCPServer` is declarative — `spec.source.containerImage.ref`, `spec.config.arguments`,
+  `spec.config.storage[]` (ConfigMap mounts) and `spec.runtime.security.serviceAccountName`. The
+  operator owns the Deployment and Service, so never hand-write them; `status.address` publishes
+  the URL and `phase: Running` means reconciled.
+- Its `config.toml` has the same trap as the Dev Spaces demo: **`port` is a string**, and the
+  server re-reads config only on SIGHUP.
+- **The operator-managed server is NOT `--stateless`**, unlike the Dev Spaces one. `tools/list`
+  straight after `initialize` is rejected with `method "tools/list" is invalid during session
+  initialization`; a client must send `notifications/initialized` and carry the returned
+  `Mcp-Session-Id` header. Verified live: 14 tools, zero write tools with `read_only = true`.
+
 ## Lightspeed + OGX + the incident MCP (non-obvious)
 - **The OGX server's own NetworkPolicy admits only the same namespace,
   `redhat-ods-applications` and the router.** Dev Spaces user namespaces and

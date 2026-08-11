@@ -85,6 +85,11 @@ rhoai_feature_catalog:
     components: [ogx, llamastackoperator]
     default: true
     description: "OGX / Llama Stack API server + Gen AI Playground"
+  ai_gateway:
+    components: [aigateway]
+    default: false
+    description: "AI Gateway — MCP server hosting/routing (provides the MCP server CRD the dashboard catalog installs into)"
+
   mlflow:
     components: [mlflowoperator]
     default: false
@@ -371,6 +376,31 @@ ogx_milvus_vector_db_id: "ls_milvus"
 # server is deployed.
 mcp_examples_namespace: "ai-examples"   # reuse the shared examples project
 mcp_server_name: "mcp-everything"
+# --- MCP Lifecycle Operator ---------------------------------------------------
+# Owns the MCPServer CRD (mcp.x-k8s.io/v1alpha1). The RHOAI dashboard MCP catalog
+# creates an MCPServer when you deploy from it, so without this the catalog lists
+# servers happily and then fails with
+#   "MCP server CRD is not available on this cluster".
+# It is NOT an OLM operator — it ships as one manifest, so it is in no catalog and
+# `oc get packagemanifest` will never show it.
+mcp_lifecycle_install: true
+mcp_lifecycle_manifest: "https://raw.githubusercontent.com/openshift/mcp-lifecycle-operator/release-v0.1.0/dist/install.yaml"
+mcp_lifecycle_crd: "mcpservers.mcp.x-k8s.io"
+mcp_lifecycle_namespace: "mcp-lifecycle-operator-system"     # carried in the manifest itself
+mcp_lifecycle_deployment: "mcp-lifecycle-operator-controller-manager"
+
+# A ready-to-use, read-only OpenShift MCP server in the shape the catalog deploys.
+mcp_lifecycle_deploy_example: true
+mcp_lifecycle_server_name: "openshift-mcp-server"
+mcp_lifecycle_server_namespace: "{{ mcp_examples_namespace }}"
+mcp_lifecycle_server_sa: "mcp-viewer"
+mcp_lifecycle_server_cluster_role: "view"    # read-only; cluster-reader is the wider equivalent
+mcp_lifecycle_server_image: "{{ k8s_mcp_image }}:{{ k8s_mcp_image_tag }}"
+mcp_lifecycle_server_port: 8080
+mcp_lifecycle_server_read_only: true
+mcp_lifecycle_server_log_level: 5
+mcp_lifecycle_server_toolsets: ["core", "config"]
+
 mcp_server_image: "docker.io/mcp/everything:latest"
 mcp_server_transport: "sse"          # sse (-> /sse) or streamableHttp (-> /mcp)
 mcp_server_port: 3001
