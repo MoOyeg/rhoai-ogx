@@ -15,14 +15,28 @@
     state: present
     definition: "{{ lookup('template', 'mcp_server.yaml.j2') | from_yaml_all | list }}"
 
+# NOT fatal. `until` exhaustion fails a task even with failed_when: false, and
+# the reference "everything" image is genuinely unstable — it throws
+#   Error: Not connected   (sdk/shared/protocol.js, from its notification timer)
+# and crashloops whenever no client is holding an SSE session open. Letting that
+# abort the play means the dashboard MCP catalog below never gets populated,
+# which is the part users actually see. Report it instead.
 - name: MCP — wait for the MCP server rollout
-  ansible.builtin.command: "oc rollout status deploy/{{ mcp_server_name }} -n {{ mcp_examples_namespace }} --timeout=180s"
+  ansible.builtin.command: "oc rollout status deploy/{{ mcp_server_name }} -n {{ mcp_examples_namespace }} --timeout=120s"
   register: _mcp_rollout
   changed_when: false
   failed_when: false
-  retries: 3
-  delay: 10
-  until: _mcp_rollout.rc == 0
+  ignore_errors: true
+
+- name: MCP — reference server is not staying up
+  ansible.builtin.debug:
+    msg: >-
+      '{{ mcp_server_name }}' did not roll out. The upstream image
+      {{ mcp_server_image }} crashes with "Error: Not connected" when its
+      notification timer fires with no client attached, so it flaps unless
+      something keeps an SSE session open. The catalog entry is still published,
+      and the Kubernetes MCP server (if deployed) is unaffected.
+  when: (_mcp_rollout.rc | default(1)) != 0
 
 # --- MCP catalog (dashboard) — needs the modelregistry catalog backend --------
 - name: MCP — model-registry (catalog backend) namespace present?
@@ -30,6 +44,29 @@
   register: _mrns
   changed_when: false
   failed_when: false
+
+# Advertise the devspaces-mcp Kubernetes MCP server in the catalog too, but only
+# when it is actually deployed — a catalog entry pointing at a Service that does
+# not exist just makes every tool call hang.
+- name: MCP — is the Kubernetes MCP server deployed?
+  ansible.builtin.command: >-
+    oc get svc {{ k8s_mcp_name | default('kubernetes-mcp-server') }}
+    -n {{ devspaces_mcp_namespace | default('devspaces-mcp') }}
+  register: _k8s_mcp_svc
+  changed_when: false
+  failed_when: false
+
+# k8s_mcp_url is computed inside the devspaces_mcp role, so it does not exist in
+# this play. Build it from the shared group_vars rather than depending on another
+# role's facts.
+- name: MCP — record whether to include it in the catalog
+  ansible.builtin.set_fact:
+    mcp_k8s_server_present: "{{ (_k8s_mcp_svc.rc | default(1)) == 0 }}"
+    k8s_mcp_url: >-
+      http://{{ k8s_mcp_name | default('kubernetes-mcp-server') }}.{{
+        devspaces_mcp_namespace | default('devspaces-mcp') }}.svc.cluster.local:{{
+        k8s_mcp_port | default(8080) }}/mcp
+    k8s_mcp_image_ref: "{{ k8s_mcp_image | default('') }}:{{ k8s_mcp_image_tag | default('latest') }}"
 
 - name: MCP — populate the MCP catalog sources
   when: _mrns.rc == 0
@@ -129,7 +166,7 @@
 - name: MCP — summary
   ansible.builtin.debug:
     msg:
-      - "Example MCP server '{{ mcp_server_name }}' deployed at {{ mcp_server_url }} (rollout {{ 'ready' if (_mcp_rollout.rc | default(1)) == 0 else 'starting' }})."
+      - "Example MCP server '{{ mcp_server_name }}' at {{ mcp_server_url }} — rollout {{ 'ready' if (_mcp_rollout.rc | default(1)) == 0 else 'NOT ready (upstream image crashloops; see above)' }}."
       - "Dashboard MCP catalog: {{ 'populated + mcpCatalog enabled' if _mrns.rc == 0 else 'skipped (no model-registry backend)' }}."
       - >-
         OGX toolgroup:

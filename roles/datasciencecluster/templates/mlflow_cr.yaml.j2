@@ -1,0 +1,60 @@
+# The MLflow TRACKING SERVER.
+#
+# Setting DataScienceCluster.spec.components.mlflowoperator: Managed installs the
+# OPERATOR only — it creates no server, so "MLflow" appears enabled while nothing
+# is actually listening and `oc get mlflow` is empty. This cluster-scoped CR is
+# what makes the operator deploy the tracking server, its Service and its Route.
+#
+# Two webhook rules are NOT in the openAPI schema (which reports no required
+# fields), so both only surface as a 422 on create:
+#   * the resource MUST be named `mlflow` — it is a singleton, and any other name
+#     is rejected with "MLflow resource name must be 'mlflow'";
+#   * `backendStoreUri` or `backendStoreUriFrom` MUST be set — there is no
+#     implicit sqlite default.
+apiVersion: mlflow.opendatahub.io/v1
+kind: MLflow
+metadata:
+  # Fixed by the webhook — mlflow_instance_name is deliberately not used here.
+  name: mlflow
+  labels:
+    opendatahub.io/dashboard: "true"
+spec:
+  replicas: {{ mlflow_replicas | default(1) }}
+{% if (mlflow_backend_store_secret | default('')) | length > 0 %}
+  # Preferred whenever the URI embeds a password: mutually exclusive with
+  # backendStoreUri, and keeps the credential in a Secret.
+  backendStoreUriFrom:
+    secretKeyRef:
+      name: {{ mlflow_backend_store_secret }}
+      key: {{ mlflow_backend_store_secret_key | default('backend-store-uri') }}
+{% else %}
+  # Inline URIs support only sqlite:// and postgresql://. The sqlite form needs
+  # four slashes (scheme + absolute path) and requires `storage` below, since the
+  # file lives on the PVC.
+  backendStoreUri: "{{ mlflow_backend_store_uri | default('sqlite:////mlflow/mlflow.db', true) }}"
+{% endif %}
+  # Serve artifacts through the tracking server itself, so clients need only the
+  # tracking URL — no separate S3 endpoint or credentials on every workbench.
+  serveArtifacts: {{ mlflow_serve_artifacts | default(true) | bool | lower }}
+  # file:// requires `storage`; s3://, gs://, wasbs:// etc. do not.
+  artifactsDestination: "{{ mlflow_artifacts_destination | default('file:///mlflow/artifacts', true) }}"
+
+  storage:
+    # Backs both the default sqlite metadata store and locally served artifacts.
+    # Without a volume both live in the container and vanish on every restart.
+    accessModes:
+      - {{ mlflow_storage_access_mode | default('ReadWriteOnce') }}
+    resources:
+      requests:
+        storage: {{ mlflow_storage_size | default('20Gi') }}
+{% if (mlflow_storage_class | default('')) | length > 0 %}
+    storageClassName: "{{ mlflow_storage_class }}"
+{% endif %}
+{% if (ogx_namespace | default('')) | length > 0 %}
+  # OGX pushes OTLP traces to /v1/traces from its own namespace. The operator
+  # manages a default NetworkPolicy on the MLflow pod, so callers outside the
+  # MLflow namespace need an explicit CORS/origin allowance for the dashboard's
+  # tracing UI to load them.
+  extraAllowedOrigins:
+    - "https://{{ mlflow_extra_origin | default('*') }}"
+{% endif %}

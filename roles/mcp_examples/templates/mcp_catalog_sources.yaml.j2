@@ -57,3 +57,43 @@ data:
             parameters:
               - { name: a, type: number, required: true, description: First addend }
               - { name: b, type: number, required: true, description: Second addend }
+{% if mcp_k8s_server_present | default(false) | bool %}
+      # The read-only Kubernetes MCP server from the devspaces-mcp demo, when it
+      # is deployed. Worth advertising alongside the reference server because it
+      # talks to the LIVE cluster — and because the upstream "everything" image
+      # crashloops (its notification timer throws "Not connected" whenever no
+      # client holds an SSE session open), so it is often the only entry in this
+      # catalog that actually answers.
+      - name: {{ k8s_mcp_name | default('kubernetes-mcp-server') }}
+        provider: containers
+        description: >-
+          Read-only Kubernetes/OpenShift MCP server. Lists pods, nodes, events and
+          logs from the live cluster via a {{ k8s_mcp_cluster_role | default('cluster-reader') }}
+          ServiceAccount. Every write tool is absent.
+        version: "{{ k8s_mcp_image_tag | default('latest') }}"
+        license: Apache-2.0
+        licenseLink: https://www.apache.org/licenses/LICENSE-2.0
+        repositoryUrl: https://github.com/containers/kubernetes-mcp-server
+        deploymentMode: remote
+        transports:
+          - http
+        endpoints:
+          http: "{{ k8s_mcp_url }}"
+        tags:
+          - kubernetes
+          - read-only
+        tools:
+          - name: pods_list_in_namespace
+            description: Lists the pods in a namespace.
+            accessType: read_only
+            parameters:
+              - { name: namespace, type: string, required: true, description: Namespace to list }
+          - name: events_list
+            description: Lists recent events, newest first.
+            accessType: read_only
+          - name: pods_log
+            description: Returns a pod's container logs.
+            accessType: read_only
+            parameters:
+              - { name: name, type: string, required: true, description: Pod name }
+{% endif %}

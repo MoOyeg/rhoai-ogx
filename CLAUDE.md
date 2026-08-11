@@ -283,20 +283,27 @@ export KUBECONFIG=/path/to/kubeconfig
   (`ogx_use_override_config`, `ogx_override_config.yaml.j2`). Both it and `baseConfig` need the
   ConfigMap labelled `ogx.io/watch: "true"` or the operator's cached client returns NotFound
   while `oc get cm` shows the object.
-- **But ogx-k8s-operator 0.11.0 (3.5.0-ea.2) does NOT action overrideConfig.** The webhook
-  accepts the CR, then the operator generates and mounts NOTHING:
-  `ConfigGenerated=False, reason=ConfigGenerationInactive,
-  "Declarative config generation is not active"`. With no config mounted the server falls back
-  to the config baked into the distribution image, which is Postgres-backed, and crashloops on
-  `RuntimeError: Could not connect to PostgreSQL database server`. The gate appears to be the
-  (empty) `ogx-operator-config` ConfigMap in the applications namespace. So on this build the
-  playground vector store stays broken and MCP servers cannot be attached to OGX at all —
-  `ogx_use_override_config` defaults to **false** and the implementation waits for the operator.
-- **Switching config mode does not restore the Deployment's config volume.** After moving back
-  to the typed spec the operator re-reports `ConfigGenerated=True` but leaves the Deployment
-  without its `user-config` volume, so the pod keeps crashlooping on the image's Postgres
-  default. **Delete the Deployment** and the operator rebuilds it correctly — the role does this
-  automatically, but only when a mode-switch patch actually reported `patched`.
+- **The operator DOES action overrideConfig — but only builds the config volume when it
+  CREATES the Deployment.** Patching an existing OGXServer into (or out of) override mode leaves
+  the Deployment without its `user-config` volume; the server then falls back to the config baked
+  into the distribution image, which is Postgres-backed, and crashloops on
+  `RuntimeError: Could not connect to PostgreSQL database server`. **Delete the Deployment** and
+  the operator rebuilds it correctly, mounting `user-config`. `ogx_distribution.yml` does this
+  automatically, but only when a mode-switch patch actually changed something — note `oc patch`
+  prints `patched (no change)` when it did not, so `changed_when` must exclude that or every
+  re-run bounces a healthy server.
+- The status condition `ConfigGenerated=False, reason=ConfigGenerationInactive,
+  "Declarative config generation is not active"` is **informational in override mode** — it means
+  "nothing to generate, the config is supplied verbatim", NOT that the field was ignored. Do not
+  read it as a failure; check whether the Deployment has the `user-config` volume instead.
+- Verified live with overrideConfig: `POST /v1/vector_stores` succeeds
+  (`status: completed`) with the granite embedding model, and the vLLM GPU model registers as
+  `vllm-inference/<isvc-name>` alongside the remote provider's models.
+- `GET /v1/admin/tools` and `GET /v1alpha/admin/connectors` return
+  `Internal server error` on this build — `ogx/core/admin.py` does
+  `self.deps[Api.tool_groups.value]` and `tool_groups` is a routing-table API with no provider,
+  so it is never in `deps`. Adding `tool_groups` to the config's `apis:` does not help. The
+  toolgroups themselves still register from the run config; only these admin listings are broken.
 - In override mode the operator no longer parses `spec.providers`, so it never wires the
   provider Secrets in — deliver them via `spec.workload.overrides.env[].valueFrom.secretKeyRef`
   (supported), never inline.

@@ -225,23 +225,26 @@ ogx_distribution_name_ogxserver: "rh"
 ogx_use_base_config: true
 ogx_base_config_cm: "ogx-base-config"
 # Full-config mode: supply the ENTIRE run config via spec.overrideConfig instead
-# of the typed spec.providers/resources. It is the only way to express what the
-# typed spec cannot — `vector_stores` defaults, `registered_resources.tool_groups`
-# (MCP servers), and an embedding model's `embedding_dimension`.
+# of the typed spec.providers/resources. It is the ONLY way to express what the
+# typed spec cannot, and all three are load-bearing for the Gen AI playground:
+#   * `vector_stores` defaults          -> without them CreateVectorStore fails with
+#                                          "Model '<embedding id>' not found"
+#   * an embedding model's `metadata.embedding_dimension`
+#                                       -> spec.resources.models has no metadata
+#                                          field, and registering the model without
+#                                          a dimension makes the SERVER refuse to
+#                                          start: "Embedding model must have an
+#                                          embedding dimension in its metadata"
+#   * `registered_resources.tool_groups` -> POST /v1/toolgroups is 404 on this build,
+#                                          so the run config is the only way to
+#                                          attach an MCP server to OGX
 #
-# DEFAULT false: ogx-k8s-operator 0.11.0 (RHOAI 3.5.0-ea.2) does NOT action it.
-# The CR is accepted, but the operator generates and mounts NO config —
-#   status.conditions: ConfigGenerated=False
-#                      reason=ConfigGenerationInactive
-#                      "Declarative config generation is not active"
-# — so the server falls back to the config baked into the distribution image,
-# which is Postgres-backed, and crashloops on
-#   RuntimeError: Could not connect to PostgreSQL database server
-# (verified live). The operator gates this on the empty `ogx-operator-config`
-# ConfigMap in the applications namespace. Turn this on once that build honours
-# overrideConfig; until then the playground's vector store stays broken on 3.5
-# ("Model 'None' not found") and MCP servers cannot be attached to OGX at all.
-ogx_use_override_config: false
+# The operator honours this, but ONLY builds the config volume when it CREATES the
+# Deployment. Switching an existing server between modes leaves the Deployment
+# without its `user-config` volume, so it silently falls back to the image's
+# Postgres-backed default and crashloops — ogx_distribution.yml therefore deletes
+# the Deployment whenever the mode actually changes.
+ogx_use_override_config: true
 ogx_override_config_cm: "ogx-override-config"
 # MCP servers to attach as OGX toolgroups, e.g.
 #   [{id: "mcp::kubernetes", uri: "http://kubernetes-mcp-server.devspaces-mcp.svc.cluster.local:8080/mcp"}]
@@ -428,6 +431,26 @@ autorag_run_name: "autorag-run"
 # in the datasciencecluster role (DB is created + waited-Ready before the CR to
 # avoid a dirty-migration crashloop). Set create_default_model_registry=false to
 # skip, or change the name.
+# --- MLflow tracking server ---------------------------------------------------
+# The mlflow feature sets mlflowoperator: Managed, which deploys only the
+# operator. This creates the cluster-scoped MLflow CR that actually runs the
+# tracking server (HTTPS on 8443 — not upstream MLflow's HTTP/5000).
+create_default_mlflow: true
+# The MLflow CR is a singleton the webhook forces to be named `mlflow`; this is
+# only used to look the object up.
+mlflow_instance_name: "mlflow"
+mlflow_deployment_name: "mlflow"
+mlflow_replicas: 1
+mlflow_serve_artifacts: true          # clients need only the tracking URL, no S3 creds
+mlflow_storage_size: "20Gi"           # backs the sqlite metadata store + local artifacts
+mlflow_storage_access_mode: "ReadWriteOnce"
+mlflow_storage_class: ""              # "" -> cluster default
+mlflow_backend_store_uri: ""          # "" -> sqlite:////mlflow/mlflow.db on the PVC; only sqlite:// and postgresql:// are accepted
+mlflow_backend_store_secret: ""       # preferred when the URI embeds a password
+mlflow_backend_store_secret_key: "backend-store-uri"
+mlflow_artifacts_destination: ""      # "" -> file:///mlflow/artifacts on the PVC
+mlflow_extra_origin: "*"
+
 create_default_model_registry: true
 default_model_registry_name: "example"
 model_registry_namespace: "rhoai-model-registries"   # = the component's registriesNamespace

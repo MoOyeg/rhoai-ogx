@@ -254,7 +254,12 @@
         -n {{ ogx_namespace }} --type=merge
         -p '{"spec":{"providers":null,"resources":null,"storage":null,"disabledAPIs":null,"baseConfig":null}}'
       register: _ogx_drop_typed
-      changed_when: "'patched' in (_ogx_drop_typed.stdout | default(''))"
+      # `oc patch` prints "patched (no change)" when the object was already in the
+      # desired state, so matching on 'patched' alone reports changed EVERY run —
+      # which would delete and rebuild a healthy OGX Deployment on every re-run.
+      changed_when:
+        - "'patched' in (_ogx_drop_typed.stdout | default(''))"
+        - "'(no change)' not in (_ogx_drop_typed.stdout | default(''))"
       failed_when: false
       when:
         - ogx_use_ogxserver | bool
@@ -266,7 +271,12 @@
         -n {{ ogx_namespace }} --type=merge
         -p '{"spec":{"overrideConfig":null}}'
       register: _ogx_drop_override
-      changed_when: "'patched' in (_ogx_drop_override.stdout | default(''))"
+      # `oc patch` prints "patched (no change)" when the object was already in the
+      # desired state, so matching on 'patched' alone reports changed EVERY run —
+      # which would delete and rebuild a healthy OGX Deployment on every re-run.
+      changed_when:
+        - "'patched' in (_ogx_drop_override.stdout | default(''))"
+        - "'(no change)' not in (_ogx_drop_override.stdout | default(''))"
       failed_when: false
       when:
         - ogx_use_ogxserver | bool

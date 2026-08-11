@@ -1,0 +1,73 @@
+---
+# Create the MLflow tracking SERVER.
+#
+# `mlflowoperator: Managed` on the DSC only installs the operator's controller —
+# it deploys no server. Without the cluster-scoped MLflow CR below, the feature
+# looks enabled (component Ready, controller-manager Running) while `oc get
+# mlflow` is empty, nothing listens, and roles/model_serving/tasks/mlflow_tracing.yml
+# silently reports "no MLflow found" so OGX tracing is never wired up.
+
+- name: MLflow — wait for the MLflow CRD to be registered
+  ansible.builtin.command: oc get crd mlflows.mlflow.opendatahub.io
+  register: _mlflow_crd
+  changed_when: false
+  failed_when: false
+  retries: 30
+  delay: 10
+  until: _mlflow_crd.rc == 0
+
+- name: MLflow — operator has not registered its CRD yet
+  ansible.builtin.debug:
+    msg: >-
+      mlflows.mlflow.opendatahub.io is not registered, so the tracking server was
+      not created. The mlflowoperator component may still be reconciling — re-run
+      ./ansible-runner.sh features once it reports Ready.
+  when: _mlflow_crd.rc != 0
+
+- name: MLflow — create the tracking server
+  when: _mlflow_crd.rc == 0
+  block:
+    - name: MLflow — MLflow CR
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'mlflow_cr.yaml.j2') | from_yaml }}"
+
+    # The CR publishes its own in-cluster address, scheme included — RHOAI's
+    # operand is HTTPS on 8443, not the HTTP/5000 upstream MLflow defaults to, so
+    # never guess this from the Service.
+    - name: MLflow — wait for the server to publish its address
+      ansible.builtin.command: >-
+        oc get mlflow {{ mlflow_instance_name | default('default') }}
+        -o jsonpath={.status.address.url}
+      register: _mlflow_addr
+      changed_when: false
+      failed_when: false
+      retries: 40
+      delay: 15
+      until: (_mlflow_addr.stdout | default('') | trim) is match('^https?://.+')
+
+    - name: MLflow — wait for the deployment to roll out
+      ansible.builtin.shell: |
+        set -o pipefail
+        ns=$(oc get deploy -A --field-selector metadata.name={{ mlflow_deployment_name | default('mlflow') }} \
+             -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null)
+        [ -n "$ns" ] || exit 1
+        oc rollout status deploy/{{ mlflow_deployment_name | default('mlflow') }} -n "$ns" --timeout=300s
+      args:
+        executable: /bin/bash
+      register: _mlflow_rollout
+      changed_when: false
+      failed_when: false
+
+    - name: MLflow — result
+      ansible.builtin.debug:
+        msg:
+          - >-
+            MLflow tracking server: {{ (_mlflow_addr.stdout | default('') | trim)
+            | default('address not published yet', true) }}
+          - "  rollout: {{ 'ready' if (_mlflow_rollout.rc | default(1)) == 0 else 'still starting — check `oc get mlflow`' }}"
+          - >-
+            Wire OGX traces into it with:
+            ./ansible-runner.sh ogx -e ogx_telemetry_enabled=true
+            (or add the ogx_tracing feature). See mlflow_tracing.yml — it
+            discovers this address automatically.

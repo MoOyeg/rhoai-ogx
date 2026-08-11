@@ -289,3 +289,13 @@
   when:
     - "'model_registry' in effective_features"
     - create_default_model_registry | bool
+
+# --- MLflow tracking server ---------------------------------------------------
+# `mlflowoperator: Managed` installs the operator ONLY. Without the cluster-scoped
+# MLflow CR there is no tracking server at all, so the feature looks enabled while
+# `oc get mlflow` is empty and OGX tracing silently never wires up.
+- name: MLflow — create the tracking server instance
+  ansible.builtin.include_tasks: mlflow_instance.yml
+  when:
+    - "'mlflow' in effective_features"
+    - create_default_mlflow | bool
